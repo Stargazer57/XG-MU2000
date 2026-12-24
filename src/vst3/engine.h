@@ -13,6 +13,7 @@
 
 #pragma once
 
+#include "xged.h"
 #include "analog_out.h"
 #include "ui/bridge.h"
 #include "ui/cpu_meter.h"
@@ -182,6 +183,8 @@ public:
 
 	// パネルの画面と触れ合う口。ボタンは画面から、LCD の写しはこちらから
 	ui::bridge &panel() { return m_bridge; }
+	// S-MU2000 XGE: XG Editerer's setup, saved with the song (xged.h)
+	xged_store &xged() { return m_xged; }
 
 	// firmware のワーク RAM から XG の値を直接写す。echo も直列も使わないので
 	// その場で 1 枚取れる。状態を戻した直後の Automation の種に使う
@@ -309,6 +312,7 @@ public:
 	void set_realtime_workgroup(void *wg);
 
 private:
+	xged_store m_xged;
 	// 機械に触る仕事を、m_machine を取ってその場でやる
 	bool on_machine(const std::function<void(mu2000 &)> &fn);
 	std::mutex m_machine;                   // m_mu と、音を作る途中の入れ物を守る

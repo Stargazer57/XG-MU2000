@@ -70,14 +70,24 @@ namespace {
 
 // ---- このプラグインを表す番号。一度決めたら変えられない
 //      （変えるとホストが別物とみなし、保存した曲から見つからなくなる）
+#ifdef SMU2000_XGED
+// S-MU2000 XGE (xged.h) is a plug-in of its own, next to S-MU2000: own numbers and names
+static const FUID kProcessorUID(0x5D2E4B70, 0xA1C34F92, 0x8B0E7A61, 0x58474500);
+#else
 static const FUID kProcessorUID(0x5D2E4B70, 0xA1C34F92, 0x8B0E7A61, 0x4D553000);
+#endif
 // 同じ本体を**エフェクトとして**も名乗る（issue #191）。オーディオトラックのエフェクトの枠に挿せて、
 // トラックの音が A/D INPUT に入る。中身は同じで、違うのは分類（Fx）と、音声入力がメインのバスに
 // なることと、挿した直後に A/D パートが鳴るようにしておくこと（engine::want_ad_through）
+#ifdef SMU2000_XGED
+static const FUID kFxProcessorUID(0x5D2E4B70, 0xA1C34F92, 0x8B0E7A61, 0x58474546);
+constexpr const char *kPlugName   = "S-MU2000 XGE";
+constexpr const char *kFxPlugName = "S-MU2000 XGE FX";
+#else
 static const FUID kFxProcessorUID(0x5D2E4B70, 0xA1C34F92, 0x8B0E7A61, 0x4D553046);
-
 constexpr const char *kPlugName   = "S-MU2000";
 constexpr const char *kFxPlugName = "S-MU2000 FX";
+#endif
 constexpr const char *kVendor     = "tarboh";
 constexpr const char *kVersion    = "0.1.0.0";
 
@@ -536,6 +546,16 @@ public:
 			if (stream->read(&v, sizeof(v), &got) == kResultOk && got == sizeof(v) && v >= 0.0f && v <= 1.0f)
 				m_engine.panel().set_out_boost(v);
 		}
+		// Version 7 (S-MU2000 XGE only): XG Editerer's setup, to put the editor back where it was
+		if (version >= 7) {
+			int32 len = 0;
+			if (stream->read(&len, sizeof(len), &got) == kResultOk && got == sizeof(len) &&
+			    len > 0 && size_t(len) <= smu2000::vst3::xged_store::MAX_SETUP) {
+				std::vector<uint8_t> xs(static_cast<size_t>(len));
+				if (stream->read(xs.data(), len, &got) == kResultOk && got == len)
+					m_engine.xged().set(xs.data(), xs.size());
+			}
+		}
 
 		// 起動が終わっていないと戻せない。終わるまで待つ
 		m_engine.wait_ready(3000);
@@ -564,7 +584,11 @@ public:
 		// 開き直しても、音色もエフェクトもそのまま戻る
 		if (!stream)
 			return kResultFalse;
+#ifdef SMU2000_XGED
+		int32 version = 7;
+#else
 		int32 version = 6;
+#endif
 		float gain = m_engine.panel().gain();
 		m_engine.card_flush();   // プロジェクトを保存するときに、カードのファイルも揃える
 		int32 written = 0;
@@ -597,6 +621,14 @@ public:
 		// 版 6: Output Gain（0〜1）
 		float boost = m_engine.panel().out_boost();
 		stream->write(&boost, sizeof(boost), &written);
+#ifdef SMU2000_XGED
+		// 版 7: XG Editerer's setup (xged.h)
+		const std::vector<uint8_t> xs = m_engine.xged().get();
+		int32 xn = int32(xs.size());
+		stream->write(&xn, sizeof(xn), &written);
+		if (xn)
+			stream->write(const_cast<uint8_t *>(xs.data()), xn, &written);
+#endif
 		return kResultOk;
 	}
 

@@ -434,9 +434,17 @@ LRESULT win_window::handle(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 }
 
 
+#ifdef SMU2000_XGED
+plug_window *xged_window_create(plug_view &owner);   // xged_win.cpp: XG Editerer instead of the panel
+#endif
+
 plug_window *plug_window_create(plug_view &owner)
 {
+#ifdef SMU2000_XGED
+	return xged_window_create(owner);
+#else
 	return new win_window(owner);
+#endif
 }
 
 } // namespace vst3

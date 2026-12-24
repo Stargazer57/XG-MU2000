@@ -218,12 +218,31 @@ plug_view::plug_view(engine &eng, FUnknown *owner)
 	if (remembered)
 		m_w = std::clamp(remembered, VIEW_W_MIN, VIEW_W_MAX);
 	// 絵は 1000:400、その上の帯（一覧・エディタ…）は比の外に足す
-	m_h = m_w * ui::LOGICAL_H / ui::LOGICAL_W + m_impl->panel.top_inset();
+	m_h = height_for(m_w);
 	m_impl->panel.resize(m_w, m_h);
 }
 
+#ifdef SMU2000_XGED
+int plug_view::default_width()  { return XGED_W; }
+#else
 int plug_view::default_width()  { return ui::LOGICAL_W; }
+#endif
+
+// The height for a width: the panel's 1000:400 plus the toolbar strip above it,
+// or, in S-MU2000 XGE, XG Editerer's own shape
+int plug_view::height_for(int w) const
+{
+#ifdef SMU2000_XGED
+	return w * XGED_H / XGED_W;
+#else
+	return w * ui::LOGICAL_H / ui::LOGICAL_W + m_impl->panel.top_inset();
+#endif
+}
+#ifdef SMU2000_XGED
+int plug_view::default_height() { return XGED_H; }
+#else
 int plug_view::default_height() { return ui::LOGICAL_H + ui::toolbar::HEIGHT; }
+#endif
 
 plug_view::~plug_view()
 {
@@ -424,8 +443,7 @@ tresult PLUGIN_API plug_view::checkSizeConstraint(ViewRect *rect)
 	// 横に長い機械なので、縦横比はこちらで決めてしまう。上の帯は比の外に
 	// 足す（gui.exe の窓と同じ）。足さないと絵が高さで決まって左右が余る
 	const int w = std::max<int32>(rect->getWidth(), min_w());
-	const int h = std::max<int32>(w * ui::LOGICAL_H / ui::LOGICAL_W + m_impl->panel.top_inset(),
-	                              int(180 * m_scale + 0.5));
+	const int h = std::max<int32>(height_for(w), int(180 * m_scale + 0.5));
 	rect->right = rect->left + w;
 	rect->bottom = rect->top + h;
 	return kResultTrue;

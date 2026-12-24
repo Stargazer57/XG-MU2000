@@ -92,6 +92,9 @@ public:
 	int  reported_height() const;
 	// 開く前の大きさ（VST2 は窓を作る前に聞いてくる）。1000 × (400 + 上の帯)
 	static int default_width();
+	int height_for(int w) const;
+	// S-MU2000 XGE: XG Editerer's panel is 737 x 498 at 1x, opened at 1.3x like its own window
+	static constexpr int XGED_W = 958, XGED_H = 647;
 	static int default_height();
 
 	// The panel's fonts need an ImGui context and no open frame; the platform
@@ -107,6 +110,7 @@ public:
 	void focus_lost();
 	void mouse_right(int x, int y);         // the card slot answers a right click
 	void log_line(const char *text);        // one line to the engine's log
+	engine &eng() { return m_engine; }      // S-MU2000 XGE: the editor link reaches the engine through this
 
 	// ---- SmartMedia (the card slot on the front panel)
 	//

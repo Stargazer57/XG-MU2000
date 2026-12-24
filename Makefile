@@ -185,6 +185,22 @@ endif
 endif
 BUILD ?= build
 
+# ---- S-MU2000 XGE: the same plug-in with XG Editerer as its editor (src/vst3/xged.h)
+#   make vst3 XGED=1          build-xge/S-MU2000-XGE.vst3
+#   make install-vst3 XGED=1  copy it next to S-MU2000.vst3
+# A plug-in of its own (own name and class IDs), so both can be installed.
+# Its objects go to their own folder, so they never mix with the normal build.
+XGED ?= 0
+ifeq ($(XGED),1)
+ifeq ($(origin BUILD),file)
+BUILD := $(BUILD)-xge
+endif
+CXXFLAGS += -DSMU2000_XGED=1
+VST3_NAME := S-MU2000-XGE
+else
+VST3_NAME := S-MU2000
+endif
+
 ifeq ($(PLATFORM),windows)
 ifeq ($(ASIO),1)
 CMAKE ?= cmake
@@ -536,14 +552,14 @@ $(BUILD)/live$(EXE): $(OBJS) $(BUILD)/src/mu2000.o $(BUILD)/src/ui/midi_in.o $(L
 #   make vst3      build/S-MU2000.vst3/ にバンドルを作る
 #   make install-vst3   それを VST3 の置き場へ複製する
 
-VST3_DIR  := $(BUILD)/S-MU2000.vst3
-VST3_BIN  := $(VST3_DIR)/Contents/x86_64-win/S-MU2000.vst3
+VST3_DIR  := $(BUILD)/$(VST3_NAME).vst3
+VST3_BIN  := $(VST3_DIR)/Contents/x86_64-win/$(VST3_NAME).vst3
 VST3_INC  := -I third_party/vst3
 
 VST3_SDK_SRCS := 	third_party/vst3/pluginterfaces/base/funknown.cpp 	third_party/vst3/pluginterfaces/base/coreiids.cpp 	third_party/vst3/pluginterfaces/base/conststringtable.cpp 	third_party/vst3/pluginterfaces/base/ustring.cpp
 
 VST3_SRCS := src/vst3/plugin.cpp src/vst3/engine.cpp src/vst3/iids.cpp src/vst3/automation.cpp \
-             src/vst3/view.cpp src/vst3/view_win.cpp \
+             src/vst3/view.cpp src/vst3/view_win.cpp src/vst3/xged_win.cpp \
              src/ui/panel.cpp src/ui/layout.cpp src/ui/svg.cpp src/ui/png.cpp src/ui/editor.cpp \
              src/ui/effects.cpp src/xg/model.cpp $(VST3_SDK_SRCS)
 VST3_OBJS := $(VST3_SRCS:%.cpp=$(BUILD)/vst3obj/%.o)
@@ -583,9 +599,9 @@ ifeq ($(PROGRAMFILES),)
 	$(error CROSS=windows: there is no Program Files here -- pass VST3_INSTALL=<dir> to copy the bundle somewhere you can pick it up from)
 endif
 endif
-	rm -rf "$(VST3_INSTALL)/S-MU2000.vst3"
+	rm -rf "$(VST3_INSTALL)/$(VST3_NAME).vst3"
 	cp -r $(VST3_DIR) "$(VST3_INSTALL)/"
-	@echo "入れた: $(VST3_INSTALL)/S-MU2000.vst3"
+	@echo "入れた: $(VST3_INSTALL)/$(VST3_NAME).vst3"
 
 # 工場が名乗るかどうかだけを確かめる小さな道具
 $(BUILD)/vst3probe$(EXE): $(BUILD)/vst3obj/src/vst3/probe.o $(BUILD)/vst3obj/src/vst3/probe_host_win.o                         $(BUILD)/vst3obj/src/vst3/iids.o                         $(BUILD)/vst3obj/third_party/vst3/pluginterfaces/base/funknown.o                         $(BUILD)/vst3obj/third_party/vst3/pluginterfaces/base/coreiids.o                         $(BUILD)/vst3obj/third_party/vst3/pluginterfaces/base/conststringtable.o                         $(BUILD)/vst3obj/third_party/vst3/pluginterfaces/base/ustring.o                         $(BUILD)/src/smf.o $(BUILD)/src/compat/compat.o
