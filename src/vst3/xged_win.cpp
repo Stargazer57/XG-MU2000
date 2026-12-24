@@ -43,34 +43,61 @@ HINSTANCE xged_module()
 	return HINSTANCE(self);
 }
 
-// Where XG Editerer lives. It writes its own path here every time it starts
-// (%APPDATA%\XGEdit\app_path.txt, one line, UTF-8), so running it once on its
-// own is enough for the plug-in to find it
-std::wstring editor_path()
+std::wstring widen(const std::string &s)
 {
-	const wchar_t *appdata = _wgetenv(L"APPDATA");
-	if (!appdata)
-		return {};
-	std::wstring file = std::wstring(appdata) + L"\\XGEdit\\app_path.txt";
-	FILE *f = _wfopen(file.c_str(), L"rb");
-	if (!f)
-		return {};
-	char buf[2048] = {};
-	const size_t n = fread(buf, 1, sizeof(buf) - 1, f);
-	fclose(f);
-	std::string s(buf, n);
-	while (!s.empty() && (s.back() == '\r' || s.back() == '\n' || s.back() == ' '))
-		s.pop_back();
-	if (s.size() >= 3 && (unsigned char)s[0] == 0xEF && (unsigned char)s[1] == 0xBB && (unsigned char)s[2] == 0xBF)
-		s.erase(0, 3);
-	if (s.empty())
-		return {};
 	const int wn = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), int(s.size()), nullptr, 0);
 	std::wstring w(size_t(wn), L'\0');
 	MultiByteToWideChar(CP_UTF8, 0, s.c_str(), int(s.size()), w.data(), wn);
-	if (GetFileAttributesW(w.c_str()) == INVALID_FILE_ATTRIBUTES)
-		return {};
 	return w;
+}
+
+bool exists(const std::wstring &p)
+{
+	return !p.empty() && GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+// Where XG Editerer lives, and the Python that runs it. XG Editerer writes both
+// every time it starts (%APPDATA%\XGEdit\app_path.txt: line 1 xgedit.pyw,
+// line 2 pythonw.exe, UTF-8), so running it once on its own is enough
+struct editor_location
+{
+	std::wstring script, python;
+};
+
+editor_location find_editor()
+{
+	editor_location loc;
+	const wchar_t *appdata = _wgetenv(L"APPDATA");
+	if (!appdata)
+		return loc;
+	std::wstring file = std::wstring(appdata) + L"\\XGEdit\\app_path.txt";
+	FILE *f = _wfopen(file.c_str(), L"rb");
+	if (!f)
+		return loc;
+	char buf[4096] = {};
+	const size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+	fclose(f);
+	std::string s(buf, n);
+	if (s.size() >= 3 && (unsigned char)s[0] == 0xEF && (unsigned char)s[1] == 0xBB && (unsigned char)s[2] == 0xBF)
+		s.erase(0, 3);
+	std::vector<std::string> lines;
+	size_t start = 0;
+	while (start <= s.size()) {
+		size_t end = s.find('\n', start);
+		if (end == std::string::npos)
+			end = s.size();
+		std::string line = s.substr(start, end - start);
+		while (!line.empty() && (line.back() == '\r' || line.back() == ' '))
+			line.pop_back();
+		if (!line.empty())
+			lines.push_back(line);
+		start = end + 1;
+	}
+	if (!lines.empty() && exists(widen(lines[0])))
+		loc.script = widen(lines[0]);
+	if (lines.size() > 1 && exists(widen(lines[1])))
+		loc.python = widen(lines[1]);
+	return loc;
 }
 
 // Waits for an overlapped operation, or for the stop event. True = it completed
@@ -172,6 +199,7 @@ public:
 private:
 	static LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp);
 	void start_editor();
+	bool launch(const editor_location &loc, const std::wstring &args);
 	void serve();                 // the pipe thread
 	void stop_link();
 
@@ -213,8 +241,8 @@ bool xged_window::attach(void *parent, int w, int h)
 
 void xged_window::start_editor()
 {
-	const std::wstring path = editor_path();
-	if (path.empty()) {
+	const editor_location loc = find_editor();
+	if (loc.script.empty()) {
 		m_note = L"XG Editerer was not found.\n\nStart xgedit.pyw once on its own, so it can tell the "
 		         L"plug-in where it is, then close and reopen this window.";
 		InvalidateRect(m_hwnd, nullptr, TRUE);
@@ -240,23 +268,47 @@ void xged_window::start_editor()
 
 	wchar_t args[256];
 	swprintf(args, 256, L"--embed %llu --link \"%ls\"", (unsigned long long)(uintptr_t)m_hwnd, m_pipe.c_str());
+	if (!launch(loc, args)) {
+		m_note = L"Could not start XG Editerer (" + loc.script + L").\n\nIs Python installed? Start "
+		         L"xgedit.pyw once on its own, then reopen this window.";
+		InvalidateRect(m_hwnd, nullptr, TRUE);
+		return;
+	}
+	m_note = L"Starting XG Editerer\u2026";
+	InvalidateRect(m_hwnd, nullptr, TRUE);
+	SetTimer(m_hwnd, 1, 15000, nullptr);   // still not connected then: say so
+}
+
+// Start Python on the script directly when we know which Python runs it: a .pyw
+// file association can drop the arguments (then XG Editerer opens on its own,
+// outside the plug-in). The association is only the fallback
+bool xged_window::launch(const editor_location &loc, const std::wstring &args)
+{
+	if (!loc.python.empty()) {
+		std::wstring cmd = L"\"" + loc.python + L"\" \"" + loc.script + L"\" " + args;
+		std::wstring dir = loc.script.substr(0, loc.script.find_last_of(L"\\/"));
+		STARTUPINFOW si{};
+		si.cb = sizeof(si);
+		PROCESS_INFORMATION pi{};
+		if (CreateProcessW(loc.python.c_str(), cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+		                   nullptr, dir.empty() ? nullptr : dir.c_str(), &si, &pi)) {
+			CloseHandle(pi.hThread);
+			m_proc = pi.hProcess;
+			return true;
+		}
+	}
 	SHELLEXECUTEINFOW sei{};
 	sei.cbSize = sizeof(sei);
 	sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
 	sei.hwnd = m_hwnd;
 	sei.lpVerb = L"open";
-	sei.lpFile = path.c_str();
-	sei.lpParameters = args;
+	sei.lpFile = loc.script.c_str();
+	sei.lpParameters = args.c_str();
 	sei.nShow = SW_HIDE;               // it shows itself once it is inside our window
-	if (!ShellExecuteExW(&sei)) {
-		m_note = L"Could not start XG Editerer (" + path + L").\n\nIs Python installed, with .pyw files "
-		         L"opening in pythonw?";
-		InvalidateRect(m_hwnd, nullptr, TRUE);
-		return;
-	}
+	if (!ShellExecuteExW(&sei))
+		return false;
 	m_proc = sei.hProcess;
-	m_note = L"Starting XG Editerer\u2026";
-	InvalidateRect(m_hwnd, nullptr, TRUE);
+	return true;
 }
 
 // The pipe thread: wait for the editor, give it the stored setup, then pass
@@ -327,6 +379,7 @@ void xged_window::detach()
 		CloseHandle(m_proc);
 		m_proc = nullptr;
 	}
+	KillTimer(m_hwnd, 1);
 	SetWindowLongPtrA(m_hwnd, GWLP_USERDATA, 0);
 	DestroyWindow(m_hwnd);
 	m_hwnd = nullptr;
@@ -335,6 +388,16 @@ void xged_window::detach()
 LRESULT CALLBACK xged_window::wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
 	auto *self = reinterpret_cast<xged_window *>(GetWindowLongPtrA(h, GWLP_USERDATA));
+	if (self && msg == WM_TIMER) {
+		KillTimer(h, 1);
+		if (!self->m_connected) {
+			self->m_note = L"XG Editerer did not connect.\n\nIf it opened in a window of its own, start "
+			               L"xgedit.pyw once on its own (so it can update its settings), close it, then "
+			               L"close and reopen this window.";
+			InvalidateRect(h, nullptr, TRUE);
+		}
+		return 0;
+	}
 	if (self && msg == WM_PAINT) {
 		PAINTSTRUCT ps;
 		HDC dc = BeginPaint(h, &ps);
