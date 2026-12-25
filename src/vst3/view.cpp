@@ -165,7 +165,16 @@ struct plug_view::impl
 		              int(ui::BAR_MASTER) == PC_MASTER && int(ui::BAR_SAMPLING) == PC_SAMPLING &&
 		              int(ui::BAR_BOARD) == PC_BOARDS,
 		              "bar ids are pc_kind");
+#ifndef SMU2000_XGED
 		bar.set_items(ui::window_bar_items(false, true));
+#else
+		{
+			// S-MU2000 XGE: the original panel has a way back to XG Edit
+			std::vector<ui::tool_item> items = ui::window_bar_items(false, true);
+			items.push_back({ "XG Edit", plug_view::BAR_XGEDIT });
+			bar.set_items(items);
+		}
+#endif
 		// プラグインにもボードの窓がある（issue #221）。マスターの窓は、ボードの欄の代わりに開くボタンを出す
 		ui::xgui::set_board_window(true);
 		panel.set_top_inset(ui::toolbar::HEIGHT);
@@ -244,7 +253,9 @@ int plug_view::default_width()  { return ui::LOGICAL_W; }
 int plug_view::height_for(int w) const
 {
 #ifdef SMU2000_XGED
-	return w * XGED_H / XGED_W;
+	if (!m_classic)
+		return w * XGED_H / XGED_W;
+	return w * ui::LOGICAL_H / ui::LOGICAL_W + m_impl->panel.top_inset();
 #else
 	return w * ui::LOGICAL_H / ui::LOGICAL_W + m_impl->panel.top_inset();
 #endif
@@ -471,13 +482,33 @@ void plug_view::fonts_ready()
 		m_impl->xe_font_ctx = ImGui::GetCurrentContext();
 		m_impl->xe.load_fonts(ImGui::GetIO().Fonts);
 	}
-#else
-	m_impl->panel.fonts_ready();
 #endif
+	m_impl->panel.fonts_ready();   // (S-MU2000 XGE: for the original panel, when it is shown)
 }
 
 #ifdef SMU2000_XGED
 xge::editor &plug_view::xge() { return m_impl->xe; }
+
+// Swap XG Edit and the original panel; the host is asked for the other shape
+// (same width). A host that will not resize keeps its frame, and the view
+// draws into what it has
+void plug_view::set_classic(bool on)
+{
+	m_impl->xe.set_classic(on);
+	if (m_classic == on)
+		return;
+	m_classic = on;
+	ViewRect want(0, 0, m_w, height_for(m_w));
+	checkSizeConstraint(&want);
+	if (!(m_window && m_frame && m_frame->resizeView(this, &want) == kResultTrue)) {
+		m_h = want.getHeight();
+		if (m_window)
+			m_window->set_size(m_w, m_h);
+	}
+	m_impl->panel.resize(m_w, m_h);
+	if (m_impl->xe.take_changed())
+		m_engine.xged().set_vec(m_impl->xe.save_state());
+}
 #endif
 
 void plug_view::repaint(ImDrawList *dl, const ui::im::fonts &fonts, int w, int h)
@@ -503,6 +534,13 @@ void plug_view::repaint(ImDrawList *dl, const ui::im::fonts &fonts, int w, int h
 			if (!st.empty())
 				im.xe.load_state(st);
 		}
+		if (!im.xe.on_classic)
+			im.xe.on_classic = [this] { set_classic(true); };
+		if (im.xe.classic() != m_classic)
+			set_classic(im.xe.classic());   // as the song left it
+	}
+	if (!m_classic) {
+		impl &im = *m_impl;
 		if (!im.xe.on_ask) {
 			ui::bridge &b = m_engine.panel();
 			im.xe.on_ask = [&b](const uint8_t *p, size_t n) { return b.ask(std::vector<uint8_t>(p, p + n)); };
@@ -555,6 +593,12 @@ void plug_view::mouse_down(int x, int y)
 {
 	// **帯が先**。ここはパネルでは無いので、機器には何も伝えない
 	const int id = m_impl->bar.hit(x, y);
+#ifdef SMU2000_XGED
+	if (id == BAR_XGEDIT) {
+		set_classic(false);
+		return;
+	}
+#endif
 	if (id >= 0) {
 		m_impl->bar.set_down(id);
 		if (m_window)

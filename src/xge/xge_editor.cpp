@@ -377,6 +377,7 @@ struct editor::impl
 	std::string synth_why;
 	std::function<void()> pick_roms;
 	editor *owner = nullptr;        // for the host's dialogs
+	bool classic = false;           // the original panel is showing
 
 	// a new effect type brings its own parameter values: ask the synth for them
 	struct {
@@ -2684,6 +2685,10 @@ void editor::impl::open_settings_menu()
 	items.push_back(sep);
 	items.push_back({ "Send every edit live", [this] { opt.live = !opt.live; state_changed = true; }, opt.live });
 	items.push_back(sep);
+	items.push_back({ "Original S-MU2000 panel", [this] {
+		                 if (owner && owner->on_classic)
+			                 owner->on_classic();
+	                 } });
 	items.push_back({ "ROM folder...", [this] {
 		                 if (pick_roms)
 			                 pick_roms();
@@ -2812,6 +2817,7 @@ std::vector<uint8_t> editor::impl::save_state() const
 	kv("doc", doc_name);
 	kv("path", doc_path);
 	kv("browser", fmt_int(br.open));
+	kv("classic", fmt_int(classic));
 	kv("dirty", fmt_int(dirty));
 	put32(v, uint32_t(o.size()));
 	v.insert(v.end(), o.begin(), o.end());
@@ -2891,6 +2897,7 @@ bool editor::impl::load_state(const std::vector<uint8_t> &blob)
 	select_part(num("sel", 0));
 	if (num("browser", 0))
 		browser_open();
+	classic = num("classic", 0) != 0;
 	state_changed = false;
 	return true;
 }
@@ -3163,6 +3170,18 @@ void editor::set_synth(synth s, const std::string &why)
 }
 
 void editor::notice(const std::string &text) { m->status(text); }
+
+bool editor::classic() const { return m->classic; }
+
+void editor::set_classic(bool on)
+{
+	if (m->classic != on) {
+		m->classic = on;
+		m->state_changed = true;
+	}
+	m->popups.clear();
+	m->pressed = nullptr;
+}
 
 void editor::focus_lost()
 {

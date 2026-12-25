@@ -83,6 +83,11 @@ public:
 	std::function<bool(const uint8_t *, size_t)> on_ask;
 	std::function<bool(uint8_t &)> on_take;
 
+	// The emulator's original panel instead of this editor (a setting kept with the song)
+	std::function<void()> on_classic;
+	bool classic() const;
+	void set_classic(bool on);
+
 	std::vector<uint8_t> save_state() const;
 	bool load_state(const std::vector<uint8_t> &blob);
 	bool take_changed();

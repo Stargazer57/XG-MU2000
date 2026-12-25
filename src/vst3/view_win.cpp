@@ -359,8 +359,9 @@ LRESULT win_window::handle(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 		ImGui_ImplWin32_WndProcHandler(h, msg, wp, lp);
 	}
 #ifdef SMU2000_XGED
-	// S-MU2000 XGE: XG Editerer takes the mouse and the keys (src/xge/xge_editor.h)
-	{
+	// S-MU2000 XGE: XG Editerer takes the mouse and the keys (src/xge/xge_editor.h),
+	// unless the original panel is showing (then everything below handles them)
+	if (!m_owner.classic()) {
 		xge::editor &xe = m_owner.xge();
 		if (!xe.on_pick_roms)
 			xe.on_pick_roms = [h, &owner = m_owner] { xge_pick_roms(h, owner); };

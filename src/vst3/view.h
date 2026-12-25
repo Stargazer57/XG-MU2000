@@ -115,6 +115,11 @@ public:
 #ifdef SMU2000_XGED
 	// S-MU2000 XGE: the native XG Editerer the window feeds its input to (src/xge/xge_editor.h)
 	xge::editor &xge();
+	// Showing the emulator's original front panel instead (a toggle; the window
+	// asks the host for the other shape)
+	bool classic() const { return m_classic; }
+	void set_classic(bool on);
+	static constexpr int BAR_XGEDIT = 100;   // the strip's button back to XG Edit
 #endif
 
 	// ---- SmartMedia (the card slot on the front panel)
@@ -158,6 +163,9 @@ private:
 	// The host resized the editor while it was open: the width is written
 	// to the settings folder when the window goes (view.cpp, last_width)
 	bool m_resized = false;
+#ifdef SMU2000_XGED
+	bool m_classic = false;
+#endif
 	// Frames painted since the window was attached, up to 2: the list window
 	// opens on the second (issue #293), once the panel is on the screen
 	int m_frames = 0;
