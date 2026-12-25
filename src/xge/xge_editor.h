@@ -70,6 +70,14 @@ public:
 	std::function<void()> on_pick_roms;
 	void notice(const std::string &text);   // a line in the status bar
 
+	// File dialogs, shown by the host (modal). filters: (label, "*.xge;*.syx"); the
+	// answer is the chosen path (UTF-8, empty when cancelled) and which filter it used
+	struct file_choice { std::string path; int filter = 0; };
+	std::function<file_choice(bool save, const std::string &title,
+	                          const std::vector<std::pair<std::string, std::string>> &filters,
+	                          const std::string &initial)> on_file_dialog;
+	std::function<std::string(const std::string &title)> on_folder_dialog;
+
 	std::vector<uint8_t> save_state() const;
 	bool load_state(const std::vector<uint8_t> &blob);
 	bool take_changed();

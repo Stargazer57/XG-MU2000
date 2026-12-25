@@ -197,7 +197,7 @@ BUILD := $(BUILD)-xge
 endif
 CXXFLAGS += -DSMU2000_XGED=1
 VST3_NAME := S-MU2000-XGE
-XGED_SRCS := src/xge/xge_core.cpp src/xge/xge_tables.cpp src/xge/xge_draw.cpp src/xge/xge_editor.cpp
+XGED_SRCS := src/xge/xge_core.cpp src/xge/xge_tables.cpp src/xge/xge_draw.cpp src/xge/xge_editor.cpp src/xge/xge_settings.cpp
 else
 VST3_NAME := S-MU2000
 endif

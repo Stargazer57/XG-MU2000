@@ -53,6 +53,10 @@ namespace vst3 {
 
 #ifdef SMU2000_XGED
 static void xge_pick_roms(HWND owner, plug_view &view);   // below
+static xge::editor::file_choice xge_file_dialog(HWND owner, bool save, const std::string &title,
+                                                const std::vector<std::pair<std::string, std::string>> &filters,
+                                                const std::string &initial);
+static std::string xge_folder_dialog(HWND owner, const std::string &title);
 #endif
 
 const char *plug_window_type() { return Steinberg::kPlatformTypeHWND; }
@@ -360,6 +364,13 @@ LRESULT win_window::handle(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 		xge::editor &xe = m_owner.xge();
 		if (!xe.on_pick_roms)
 			xe.on_pick_roms = [h, &owner = m_owner] { xge_pick_roms(h, owner); };
+		if (!xe.on_file_dialog)
+			xe.on_file_dialog = [h](bool save, const std::string &title,
+			                        const std::vector<std::pair<std::string, std::string>> &filters, const std::string &init) {
+				return xge_file_dialog(h, save, title, filters, init);
+			};
+		if (!xe.on_folder_dialog)
+			xe.on_folder_dialog = [h](const std::string &title) { return xge_folder_dialog(h, title); };
 		const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
 		switch (msg) {
 		case WM_LBUTTONDOWN:
@@ -511,7 +522,7 @@ static void xge_pick_roms(HWND owner, plug_view &view)
 {
 	xge::editor &xe = view.xge();
 	BROWSEINFOW bi = {};
-	bi.hwndOwner = owner;
+	bi.hwndOwner = GetAncestor(owner, GA_ROOT);
 	bi.lpszTitle = L"Choose the folder that holds the MU2000 ROMs (mu2000_flash.bin and the dump folder)";
 	bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
 	const HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
@@ -548,6 +559,80 @@ static void xge_pick_roms(HWND owner, plug_view &view)
 	} else {
 		xe.notice("ROM folder saved: it is used from the next time the plug-in starts");
 	}
+}
+#endif
+
+#ifdef SMU2000_XGED
+// S-MU2000 XGE: the editor's file dialogs (modal, owned by the host's window)
+static std::wstring xge_wide(const std::string &s)
+{
+	const int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
+	std::wstring w(size_t(n > 0 ? n : 1), L'\0');
+	if (n > 0)
+		MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, w.data(), n);
+	w.resize(wcslen(w.c_str()));
+	return w;
+}
+
+static std::string xge_utf8(const wchar_t *w)
+{
+	const int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
+	std::string s(size_t(n > 0 ? n - 1 : 0), '\0');
+	if (n > 1)
+		WideCharToMultiByte(CP_UTF8, 0, w, -1, s.data(), n, nullptr, nullptr);
+	return s;
+}
+
+static xge::editor::file_choice xge_file_dialog(HWND owner, bool save, const std::string &title,
+                                                const std::vector<std::pair<std::string, std::string>> &filters,
+                                                const std::string &initial)
+{
+	std::wstring spec;   // "label\0pattern\0...\0"
+	for (const auto &f : filters) {
+		spec += xge_wide(f.first);
+		spec.push_back(L'\0');
+		spec += xge_wide(f.second);
+		spec.push_back(L'\0');
+	}
+	spec.push_back(L'\0');
+	wchar_t file[MAX_PATH * 4] = {};
+	const std::wstring init = xge_wide(initial);
+	wcsncpy(file, init.c_str(), MAX_PATH * 4 - 1);
+	const std::wstring wtitle = xge_wide(title);
+	OPENFILENAMEW ofn = {};
+	ofn.lStructSize = sizeof(ofn);
+	ofn.hwndOwner = GetAncestor(owner, GA_ROOT);
+	ofn.lpstrFilter = spec.c_str();
+	ofn.nFilterIndex = 1;
+	ofn.lpstrFile = file;
+	ofn.nMaxFile = MAX_PATH * 4;
+	ofn.lpstrTitle = wtitle.c_str();
+	ofn.Flags = OFN_EXPLORER | OFN_NOCHANGEDIR | (save ? OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST : OFN_FILEMUSTEXIST);
+	const BOOL ok = save ? GetSaveFileNameW(&ofn) : GetOpenFileNameW(&ofn);
+	xge::editor::file_choice ch;
+	if (ok) {
+		ch.path = xge_utf8(file);
+		ch.filter = int(ofn.nFilterIndex) - 1;
+	}
+	return ch;
+}
+
+static std::string xge_folder_dialog(HWND owner, const std::string &title)
+{
+	const std::wstring wtitle = xge_wide(title);
+	BROWSEINFOW bi = {};
+	bi.hwndOwner = GetAncestor(owner, GA_ROOT);
+	bi.lpszTitle = wtitle.c_str();
+	bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+	const HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+	PIDLIST_ABSOLUTE id = SHBrowseForFolderW(&bi);
+	wchar_t path[MAX_PATH * 4] = {};
+	const bool got = id && SHGetPathFromIDListW(id, path);
+	if (id)
+		CoTaskMemFree(id);
+	if (SUCCEEDED(co))
+		CoUninitialize();
+	return got ? xge_utf8(path) : std::string();
 }
 #endif
 

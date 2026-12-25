@@ -165,6 +165,12 @@ bool  load_xgf(image &x, const bytes &f);
 
 bytes join(const messages &m);   // messages back to back (.syx)
 
+// ---- Standard MIDI Files
+messages sysex_from_smf(const bytes &raw);   // every SysEx event, in time order (empty: not a MIDI file)
+bool smf_has_notes(const bytes &raw);
+// A format-0 file holding only these SysEx messages, spaced as schedule() paces them
+bytes smf_with_sysex(const messages &m, const std::string &name);
+
 // The pacing a real MU module needs (MIDI cable speed, settle times); seconds
 double pause_after(const message &m);
 std::vector<double> schedule(const messages &m);   // start of each message, then the end

@@ -6,6 +6,7 @@
 #include "xge_core.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <map>
 #include <set>
@@ -848,6 +849,148 @@ std::vector<double> schedule(const messages &m)
 	}
 	t.push_back(now);
 	return t;
+}
+
+// ------------------------------------------------------------------ Standard MIDI Files
+
+namespace {
+
+struct smf_event { long t; int seq; message m; bool note; };
+
+std::vector<smf_event> smf_events(const bytes &raw)
+{
+	std::vector<smf_event> out;
+	if (raw.size() < 14 || raw[0] != 'M' || raw[1] != 'T' || raw[2] != 'h' || raw[3] != 'd')
+		return out;
+	auto be32 = [&raw](size_t p) { return size_t(raw[p]) << 24 | size_t(raw[p + 1]) << 16 | size_t(raw[p + 2]) << 8 | raw[p + 3]; };
+	size_t pos = 8 + be32(4);
+	int seq = 0;
+	while (pos + 8 <= raw.size()) {
+		const bool trk_ok = raw[pos] == 'M' && raw[pos + 1] == 'T' && raw[pos + 2] == 'r' && raw[pos + 3] == 'k';
+		const size_t ln = be32(pos + 4);
+		const size_t a = pos + 8, b = std::min(raw.size(), a + ln);
+		pos = a + ln;
+		if (!trk_ok)
+			continue;
+		size_t i = a;
+		long t = 0;
+		int status = 0;
+		message pending;
+		auto vl = [&]() {
+			long n = 0;
+			while (i < b) {
+				const uint8_t c = raw[i++];
+				n = n << 7 | (c & 0x7F);
+				if (c < 0x80)
+					break;
+			}
+			return n;
+		};
+		while (i < b) {
+			t += vl();
+			if (i >= b)
+				break;
+			const uint8_t c = raw[i];
+			if (c == 0xFF) {
+				if (i + 1 >= b)
+					break;
+				const uint8_t typ = raw[i + 1];
+				i += 2;
+				i += size_t(vl());
+				if (typ == 0x2F)
+					break;
+				continue;
+			}
+			if (c == 0xF0 || c == 0xF7) {
+				i++;
+				const size_t n = size_t(vl());
+				const size_t e = std::min(b, i + n);
+				if (c == 0xF0)
+					pending.assign(1, 0xF0);
+				pending.insert(pending.end(), raw.begin() + long(i), raw.begin() + long(e));
+				i = e;
+				if (!pending.empty() && pending.back() == 0xF7) {
+					out.push_back({ t, seq++, pending, false });
+					pending.clear();
+				}
+				continue;
+			}
+			if (c & 0x80) {
+				status = c;
+				i++;
+			}
+			const int hi = status & 0xF0;
+			if (hi == 0x90 && i + 1 < b && raw[i + 1] > 0)
+				out.push_back({ t, seq++, {}, true });
+			i += (hi == 0xC0 || hi == 0xD0) ? 1 : 2;
+		}
+	}
+	std::stable_sort(out.begin(), out.end(), [](const smf_event &x, const smf_event &y) {
+		return x.t != y.t ? x.t < y.t : x.seq < y.seq;
+	});
+	return out;
+}
+
+void put_varlen(bytes &o, unsigned long n)
+{
+	uint8_t tmp[5];
+	int k = 0;
+	tmp[k++] = uint8_t(n & 0x7F);
+	while (n >>= 7)
+		tmp[k++] = uint8_t(0x80 | (n & 0x7F));
+	while (k--)
+		o.push_back(tmp[k]);
+}
+
+} // namespace
+
+messages sysex_from_smf(const bytes &raw)
+{
+	messages out;
+	for (smf_event &e : smf_events(raw))
+		if (!e.note)
+			out.push_back(std::move(e.m));
+	return out;
+}
+
+bool smf_has_notes(const bytes &raw)
+{
+	for (const smf_event &e : smf_events(raw))
+		if (e.note)
+			return true;
+	return false;
+}
+
+bytes smf_with_sysex(const messages &msgs, const std::string &name)
+{
+	constexpr int PPQ = 480, TEMPO = 500000;
+	const double secs_per_tick = TEMPO / 1e6 / PPQ;
+	const std::vector<double> times = schedule(msgs);
+	bytes trk;
+	if (!name.empty()) {
+		const std::string nb = name.substr(0, 120);
+		trk.insert(trk.end(), { 0x00, 0xFF, 0x03 });
+		put_varlen(trk, nb.size());
+		trk.insert(trk.end(), nb.begin(), nb.end());
+	}
+	trk.insert(trk.end(), { 0x00, 0xFF, 0x51, 0x03, uint8_t(TEMPO >> 16), uint8_t(TEMPO >> 8 & 0xFF), uint8_t(TEMPO & 0xFF) });
+	long last = 0;
+	for (size_t k = 0; k < msgs.size(); k++) {
+		const long tick = std::lround(times[k] / secs_per_tick);
+		put_varlen(trk, static_cast<unsigned long>(tick - last));
+		trk.push_back(0xF0);
+		put_varlen(trk, msgs[k].size() - 1);
+		trk.insert(trk.end(), msgs[k].begin() + 1, msgs[k].end());
+		last = tick;
+	}
+	const long end = std::lround(times.back() / secs_per_tick);
+	put_varlen(trk, static_cast<unsigned long>(std::max(0L, end - last)));
+	trk.insert(trk.end(), { 0xFF, 0x2F, 0x00 });
+	bytes f = { 'M', 'T', 'h', 'd', 0, 0, 0, 6, 0, 0, 0, 1, uint8_t(PPQ >> 8), uint8_t(PPQ & 0xFF), 'M', 'T', 'r', 'k' };
+	const size_t n = trk.size();
+	f.insert(f.end(), { uint8_t(n >> 24), uint8_t(n >> 16 & 0xFF), uint8_t(n >> 8 & 0xFF), uint8_t(n & 0xFF) });
+	f.insert(f.end(), trk.begin(), trk.end());
+	return f;
 }
 
 } // namespace xge

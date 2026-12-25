@@ -4,6 +4,7 @@
 #include "xge_editor.h"
 
 #include "xge_draw.h"
+#include "xge_settings.h"
 #include "xge_tables.h"
 
 #include "imgui.h"
@@ -20,6 +21,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <filesystem>
 
 namespace xge {
 
@@ -357,6 +359,58 @@ struct editor::impl
 	editor::synth synth_state = editor::synth::ready;
 	std::string synth_why;
 	std::function<void()> pick_roms;
+	editor *owner = nullptr;        // for the host's dialogs
+
+	// ---- the files
+	std::string doc_path;           // UTF-8; empty: untitled or imported
+	std::string doc_source;         // an imported .syx / .mid
+	shared_settings shared;         // favorites, recent files (shared with the standalone app)
+	void open_menu(ctrl *c);
+	void confirm_discard(std::function<void()> then, ctrl *c = nullptr);
+	void cmd_open();
+	void cmd_new();
+	void open_file(const std::string &path);
+	bool cmd_save();
+	bool cmd_save_as();
+	bool save_other(const std::string &path, const std::string &ext);
+	void cmd_export();
+	void batch_menu(ctrl *c);
+	void batch(const std::string &ext);
+	void add_recent(const std::string &path);
+	static std::string base_name(const std::string &path);
+	static std::string ext_of(const std::string &path);
+
+	// ---- the Voice List (an overlay over the left of the panel)
+	struct ventry { int prg, lsb, msb; std::string name; rgb mark; bool has_mark; std::string bank; int el; };
+	struct vtype { std::string label; std::vector<int> msbs; std::vector<std::string> cats; std::map<int, std::vector<ventry>> by_cat; };
+	struct {
+		bool open = false;
+		std::vector<vtype> types;
+		int type_i = 0, cat_i = 0, cat_scroll = 0, voice_scroll = 0;
+		std::string query;
+		bool search = false;            // the search field has the keys
+		std::string hover_kind;
+		int hover_i = -1;
+		bool info = false, mark_additions = false;
+		std::string res_key;
+		std::vector<ventry> res;
+	} br;
+	static constexpr float BX = 108.5f, BY = 64, BW = 440, BH = 292;
+	void browser_open();
+	void browser_load();
+	void browser_sync();
+	void browser_draw();
+	bool browser_contains(float bx, float by) const { return br.open && bx >= BX && bx <= BX + BW && by >= BY && by <= BY + BH; }
+	bool browser_hit(float bx, float by, std::string &kind, int &i);
+	void browser_click(float bx, float by);
+	void browser_right(float bx, float by);
+	void browser_wheel(float bx, float by, int steps);
+	void browser_step(int d);
+	bool browser_key(int vk, bool ctrl);
+	const std::vector<ventry> &browser_results();
+	std::vector<ventry> browser_entries();
+	bool is_favorite(int msb, int lsb, int prg1) const;
+	void toggle_favorite(int msb, int lsb, int prg1, const std::string &name);
 	float rom_btn[4] = {};          // the notice's button (units)
 	void draw_synth_notice();
 
@@ -821,6 +875,7 @@ struct editor::impl
 	void effect_select_menu(ctrl *c);
 	void effect_type_menu(ctrl *c);
 	void open_settings_menu();
+	ctrl *find_button(const std::string &label);
 	void set_model(int i);
 	void set_accent(const std::string &hex);
 
@@ -1243,7 +1298,7 @@ struct part_list : ctrl
 			a.end_edit();
 		}
 		if (c == "voice" && !axis)
-			a.status("The Voice List comes in the next build - drag the name up / down or left / right for now");
+			a.browser_open();
 	}
 	void wheel(impl &a, int s, bool) override
 	{
@@ -1574,6 +1629,39 @@ struct graph : ctrl
 			anchor_x = px[2];
 		}
 		drag(a, bx, by, 0, 0, false);
+	}
+	// Right-click an EG node: back to its centre (64 = no change from the voice)
+	void right(impl &a, float bx, float by) override
+	{
+		float x0, y0, x1, y1;
+		area(x0, y0, x1, y1);
+		std::vector<int> addrs;
+		if (a.tab == "AMP EG") {
+			float px[5], py[5];
+			int v[3];
+			amp_points(a, x0, y0, x1, y1, px, py, v);
+			int h = 1;
+			for (int i : { 2, 4 })
+				if (std::fabs(px[i] - bx) < std::fabs(px[h] - bx))
+					h = i;
+			addrs = { h == 1 ? 0x1A : h == 2 ? 0x1B : 0x1C };
+		} else if (a.tab == "PITCH EG") {
+			float px[4], py[4];
+			int v[4];
+			pitch_points(a, x0, y0, x1, y1, px, py, v);
+			int h = 0;
+			auto d2 = [&](int i) { return (px[i] - bx) * (px[i] - bx) + (py[i] - by) * (py[i] - by); };
+			for (int i : { 1, 3 })
+				if (d2(i) < d2(h))
+					h = i;
+			addrs = h == 0 ? std::vector<int>{ 0x69 } : h == 1 ? std::vector<int>{ 0x6A } : std::vector<int>{ 0x6B, 0x6C };
+		} else {
+			return;
+		}
+		a.begin_edit();
+		for (int ad : addrs)
+			setp(a, ad, 0x40, a.sel);
+		a.end_edit();
 	}
 	void setp(impl &a, int addr, int v, int p)
 	{
@@ -2048,11 +2136,11 @@ void editor::impl::build()
 	add_static([this] { g.rrect(215, 2, 545, 62, 4, col(th.PANEL), col(th.PANEL_EDGE)); });
 	{
 		struct { const char *lab; std::function<void()> fn; } btns[] = {
-			{ "OPEN", [this] { status("Opening files comes in the next build"); } },
-			{ "SAVE", [this] { status("Saving files comes in the next build (the setup is saved with the song)"); } },
-			{ "SAVE AS", [this] { status("Saving files comes in the next build (the setup is saved with the song)"); } },
-			{ "EXPORT .SYX", [this] { status("Export comes in the next build"); } },
-			{ "BATCH", [this] { status("Batch comes in the next build"); } },
+			{ "OPEN", [this] { open_menu(find_button("OPEN")); } },
+			{ "SAVE", [this] { cmd_save(); } },
+			{ "SAVE AS", [this] { cmd_save_as(); } },
+			{ "EXPORT .SYX", [this] { cmd_export(); } },
+			{ "BATCH", [this] { batch_menu(find_button("BATCH")); } },
 			{ "UNDO", [this] { undo(); } },
 			{ "SETTINGS", [this] { open_settings_menu(); } },
 		};
@@ -2330,9 +2418,9 @@ void editor::impl::build()
 	}
 	add(new text_box(628, 428, 107, 12, [this] { return upper(voice_name(sel)); },
 	                 [this](text_box *) {
-		                 status("The Voice List comes in the next build - drag the voice name in the part list for now");
+		                 br.open ? (void)(br.open = false) : browser_open();
 	                 },
-	                 "Voice (drag a name in the part list to change it)",
+	                 "Open the Voice List",
 	                 [this] {
 		                 return std::vector<int>{ x.offset(block::part, 1, sel), x.offset(block::part, 2, sel),
 		                                          x.offset(block::part, 3, sel) };
@@ -2497,6 +2585,7 @@ void editor::impl::draw_all()
 	for (auto &c : ctrls)
 		c->draw(*this);
 	draw_entry();
+	browser_draw();
 	draw_synth_notice();
 	draw_popups();
 }
@@ -2593,6 +2682,8 @@ std::vector<uint8_t> editor::impl::save_state() const
 	kv("octave", fmt_int(opt.octave));
 	kv("accent", opt.accent);
 	kv("doc", doc_name);
+	kv("path", doc_path);
+	kv("browser", fmt_int(br.open));
 	kv("dirty", fmt_int(dirty));
 	put32(v, uint32_t(o.size()));
 	v.insert(v.end(), o.begin(), o.end());
@@ -2665,16 +2756,23 @@ bool editor::impl::load_state(const std::vector<uint8_t> &blob)
 			effect = e;
 	if (kv.count("doc") && !kv["doc"].empty())
 		doc_name = kv["doc"];
+	doc_path = kv["path"];
 	dirty = num("dirty", 0);
 	set_model(mi);
 	select_part(num("sel", 0));
+	if (num("browser", 0))
+		browser_open();
 	state_changed = false;
 	return true;
 }
 
 // ====================================================================== editor
 
-editor::editor() : m(std::make_unique<impl>()) {}
+editor::editor() : m(std::make_unique<impl>())
+{
+	m->owner = this;
+	m->shared.load();
+}
 editor::~editor() = default;
 
 void editor::load_fonts(ImFontAtlas *atlas) { m->fnt.load(atlas); }
@@ -2715,6 +2813,10 @@ void editor::mouse_down(int px, int py, bool shift)
 		}
 		a.close_entry(false);     // clicking anywhere else closes the field
 	}
+	if (a.browser_contains(bx, by)) {
+		a.browser_click(bx, by);
+		return;
+	}
 	ctrl *c = a.hit(bx, by);
 	const double t = now_s();
 	const bool dbl = c && c == a.last_click && t - a.last_click_t < 0.45 && std::abs(px - a.last_click_x) < 5 &&
@@ -2750,6 +2852,16 @@ void editor::mouse_move(int px, int py, bool shift)
 		a.popup_hover(bx, by);
 		return;
 	}
+	if (a.browser_contains(bx, by)) {
+		std::string k;
+		int i = -1;
+		a.browser_hit(bx, by, k, i);
+		a.br.hover_kind = k;
+		a.br.hover_i = i;
+		a.hover_tip = "Voice List: click a voice to assign it to the selected part, right-click to make it a favorite";
+		return;
+	}
+	a.br.hover_kind.clear();
 	ctrl *c = a.hit(bx, by);
 	a.hover_tip = c ? c->tip : "";
 }
@@ -2774,6 +2886,10 @@ void editor::mouse_right(int px, int py)
 	a.close_entry(false);
 	a.mx = px;
 	a.my = py;
+	if (a.browser_contains(bx, by)) {
+		a.browser_right(bx, by);
+		return;
+	}
 	if (ctrl *c = a.hit(bx, by))
 		c->right(a, bx, by);
 }
@@ -2792,6 +2908,10 @@ void editor::wheel(int px, int py, int steps, bool shift)
 				}
 				return;
 			}
+		return;
+	}
+	if (a.browser_contains(bx, by)) {
+		a.browser_wheel(bx, by, steps);
 		return;
 	}
 	if (ctrl *c = a.hit(bx, by))
@@ -2822,6 +2942,10 @@ void editor::key(int vk, bool down, bool ctrl_held)
 		a.popups.clear();
 		return;
 	}
+	if (a.br.open && down && a.browser_key(vk, ctrl_held))
+		return;
+	if (a.br.search)                       // typing a search: no piano
+		return;
 	if (ctrl_held) {
 		if (down && vk == 'Z')
 			a.undo();
@@ -2871,6 +2995,23 @@ void editor::key(int vk, bool down, bool ctrl_held)
 void editor::chr(unsigned c)
 {
 	impl &a = *m;
+	if (a.br.open && a.br.search && !a.entry.open) {
+		if (c >= 0x20 && c != 0x7F && a.br.query.size() < 40) {
+			// UTF-8, for names typed with accents
+			if (c < 0x80) {
+				a.br.query += char(c);
+			} else if (c < 0x800) {
+				a.br.query += char(0xC0 | c >> 6);
+				a.br.query += char(0x80 | (c & 0x3F));
+			} else {
+				a.br.query += char(0xE0 | c >> 12);
+				a.br.query += char(0x80 | (c >> 6 & 0x3F));
+				a.br.query += char(0x80 | (c & 0x3F));
+			}
+			a.br.voice_scroll = 0;
+		}
+		return;
+	}
 	if (!a.entry.open)
 		return;
 	if ((c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' || c == ',') {
@@ -2887,6 +3028,7 @@ void editor::set_synth(synth s, const std::string &why)
 	m->synth_state = s;
 	m->synth_why = why;
 	m->pick_roms = on_pick_roms;
+	m->owner = this;
 }
 
 void editor::notice(const std::string &text) { m->status(text); }
@@ -2904,6 +3046,1059 @@ bool editor::take_changed()
 	const bool c = m->state_changed;
 	m->state_changed = false;
 	return c;
+}
+
+} // namespace xge
+
+namespace xge {
+
+// ====================================================================== files
+
+namespace {
+
+const std::vector<std::pair<std::string, std::string>> &file_types()
+{
+	static const std::vector<std::pair<std::string, std::string>> t = {
+		{ "XGedit95 setup (*.XGE)", "*.xge" },
+		{ "XGedit95 part (*.XGP)", "*.xgp" },
+		{ "XGedit95 drum part (*.XGD)", "*.xgd" },
+		{ "XGedit95 effects (*.XGF)", "*.xgf" },
+		{ "SysEx (*.syx)", "*.syx" },
+		{ "MIDI file (*.mid)", "*.mid" },
+	};
+	return t;
+}
+
+std::string lower(std::string s)
+{
+	for (char &c : s)
+		if (c >= 'A' && c <= 'Z')
+			c = char(c + 32);
+	return s;
+}
+
+std::string u8s(const std::filesystem::path &p)
+{
+	const std::u8string u = p.u8string();
+	return std::string(u.begin(), u.end());
+}
+
+bool file_exists(const std::string &utf8)
+{
+	std::error_code ec;
+	return std::filesystem::exists(std::filesystem::path(std::u8string(utf8.begin(), utf8.end())), ec);
+}
+
+} // namespace
+
+std::string editor::impl::base_name(const std::string &path)
+{
+	const size_t s = path.find_last_of("/\\");
+	return s == std::string::npos ? path : path.substr(s + 1);
+}
+
+std::string editor::impl::ext_of(const std::string &path)
+{
+	const std::string b = base_name(path);
+	const size_t d = b.find_last_of('.');
+	return d == std::string::npos ? "" : lower(b.substr(d));
+}
+
+ctrl *editor::impl::find_button(const std::string &label)
+{
+	for (auto &c : ctrls)
+		if (auto *b = dynamic_cast<button *>(c.get()))
+			if (b->lab() == label)
+				return b;
+	return nullptr;
+}
+
+void editor::impl::add_recent(const std::string &path)
+{
+	auto &r = shared.recent;
+	const std::string key = lower(path);
+	r.erase(std::remove_if(r.begin(), r.end(), [&key](const std::string &p) { return lower(p) == key; }), r.end());
+	r.insert(r.begin(), path);
+	if (r.size() > 10)
+		r.resize(10);
+	shared.save();
+}
+
+void editor::impl::confirm_discard(std::function<void()> then, ctrl *c)
+{
+	if (!dirty) {
+		then();
+		return;
+	}
+	const float px = c ? c->x : 300, py = c ? c->y + c->h + 1 : 60;
+	open_popup({ { "Discard the changes to " + doc_name, then }, { "Keep editing", nullptr } }, px, py, 120);
+	status("This setup has changes that are not saved");
+}
+
+void editor::impl::open_menu(ctrl *c)
+{
+	std::vector<popup_item> items;
+	items.push_back({ "Open...", [this, c] { confirm_discard([this] { cmd_open(); }, c); } });
+	items.push_back({ "New (XG defaults)", [this, c] { confirm_discard([this] { cmd_new(); }, c); } });
+	popup_item sep;
+	sep.separator = true;
+	items.push_back(sep);
+	if (shared.recent.empty())
+		items.push_back({ "(no recent files)", nullptr });
+	for (size_t i = 0; i < shared.recent.size(); i++) {
+		const std::string p = shared.recent[i];
+		const std::string dir = p.substr(0, p.find_last_of("/\\") == std::string::npos ? 0 : p.find_last_of("/\\"));
+		std::string label = fmt("%d  ", int(i + 1)) + base_name(p) + "   \xE2\x80\x94 " + base_name(dir);
+		if (!file_exists(p))
+			label += "  (missing)";
+		const bool partial = ext_of(p) == ".xgp" || ext_of(p) == ".xgd" || ext_of(p) == ".xgf";
+		items.push_back({ label, [this, p, c, partial] {
+			                 if (!file_exists(p)) {
+				                 shared.recent.erase(std::remove(shared.recent.begin(), shared.recent.end(), p), shared.recent.end());
+				                 shared.save();
+				                 status(base_name(p) + " no longer exists - removed from the recent files");
+				                 return;
+			                 }
+			                 if (partial)
+				                 open_file(p);
+			                 else
+				                 confirm_discard([this, p] { open_file(p); }, c);
+		                 } });
+	}
+	if (!shared.recent.empty())
+		items.push_back({ "Clear recent files", [this] { shared.recent.clear(); shared.save(); } });
+	open_popup(std::move(items), c ? c->x : 221, c ? c->y + c->h + 1 : 57, 150);
+}
+
+void editor::impl::cmd_new()
+{
+	begin_edit();
+	x.data = default_image();
+	end_edit();
+	base = x.data;
+	doc_name = "Untitled";
+	doc_path.clear();
+	doc_source.clear();
+	dirty = false;
+	state_changed = true;
+	status("New setup (XG defaults) - SEND ALL to put it in the synth");
+}
+
+void editor::impl::cmd_open()
+{
+	if (!owner || !owner->on_file_dialog)
+		return;
+	std::vector<std::pair<std::string, std::string>> f = {
+		{ "All XG files", "*.xge;*.xgp;*.xgd;*.xgf;*.mid;*.midi;*.syx" } };
+	for (auto &t : file_types())
+		f.push_back(t);
+	f.push_back({ "All files", "*.*" });
+	const editor::file_choice ch = owner->on_file_dialog(false, "Open", f, "");
+	if (!ch.path.empty())
+		open_file(ch.path);
+}
+
+void editor::impl::open_file(const std::string &path)
+{
+	bytes raw;
+	if (!load_file(path, raw)) {
+		status("Cannot open " + path);
+		return;
+	}
+	const std::string ext = ext_of(path);
+	const std::string name = base_name(path);
+	// part / drum part / effects: into the open setup
+	if (ext == ".xgp" || ext == ".xgd" || ext == ".xgf") {
+		begin_edit();
+		std::string msg;
+		bool ok = true;
+		if (ext == ".xgp") {
+			ok = load_xgp(x, sel, raw);
+			msg = fmt("Loaded %s into part %d", name.c_str(), sel + 1);
+		} else if (ext == ".xgd") {
+			const int s = load_xgd(x, sel, raw);
+			ok = s >= 0;
+			msg = fmt("Loaded %s into part %d (drum setup %d)", name.c_str(), sel + 1, s + 1);
+		} else {
+			ok = load_xgf(x, raw);
+			msg = "Loaded the effects from " + name;
+		}
+		end_edit();
+		if (!ok) {
+			status(name + " is not an XGedit95 " + (ext == ".xgp" ? "part" : ext == ".xgd" ? "drum" : "effects") + " file");
+			return;
+		}
+		dirty = true;
+		state_changed = true;
+		if (opt.live) {
+			if (ext == ".xgf") {
+				send_options o = send_opts();
+				o.xg_on = false;
+				o.all_parts = false;
+				o.drums = false;
+				queue_job(x.bulk_messages(o));
+			} else {
+				send_part(sel);
+			}
+		}
+		add_recent(path);
+		status(msg);
+		return;
+	}
+	image nx;
+	std::string warn;
+	if (ext == ".xge") {
+		if (raw.size() < size_t(PART_EXT_OFS + PART_COUNT * PART_EXT_SIZE)) {
+			status(name + " is too short to be an XGedit95 .XGE file");
+			return;
+		}
+		if (raw.size() != size_t(EXPECTED_SIZE))
+			warn = fmt("unexpected file size %d bytes; known blocks decoded", int(raw.size()));
+		nx.data = raw.size() == size_t(EXPECTED_SIZE) ? widen(raw) : raw;
+	} else {
+		// .syx / .mid: what an XG module would make of their SysEx, from XG defaults
+		const bool smf = raw.size() >= 4 && raw[0] == 'M' && raw[1] == 'T' && raw[2] == 'h' && raw[3] == 'd';
+		const messages ms = smf ? sysex_from_smf(raw) : split_sysex(raw);
+		int used = 0, skipped = 0;
+		for (const message &mm : ms)
+			apply_xg_sysex(nx, mm) ? used++ : skipped++;
+		if (!used) {
+			status(smf ? name + " has no XG settings" : name + ": no XG SysEx found");
+			return;
+		}
+		if (skipped)
+			warn = fmt("%d SysEx message(s) had nothing the editor can hold", skipped);
+		if (smf && smf_has_notes(raw))
+			warn += std::string(warn.empty() ? "" : "; ") + "its notes are not played here (play the file from your DAW)";
+	}
+	begin_edit();
+	x.data = nx.data;
+	end_edit();
+	undo_stack.clear();
+	redo_stack.clear();
+	base = x.data;
+	dirty = false;
+	state_changed = true;
+	const size_t dot = name.find_last_of('.');
+	if (ext == ".xge") {
+		doc_name = name;
+		doc_path = path;
+		doc_source.clear();
+	} else {
+		doc_name = dot == std::string::npos ? name : name.substr(0, dot);
+		doc_path.clear();
+		doc_source = path;
+	}
+	add_recent(path);
+	if (br.open)
+		browser_sync();
+	status((ext == ".xge" ? "Opened " + name : "Imported " + name + " - SAVE AS to keep it as an .XGE") +
+	       (warn.empty() ? "" : " (" + warn + ")") + " - SEND ALL puts it in the synth");
+}
+
+bool editor::impl::cmd_save()
+{
+	if (doc_path.empty())
+		return cmd_save_as();
+	if (!save_file(doc_path, x.data)) {
+		status("Save failed: " + doc_path);
+		return false;
+	}
+	dirty = false;
+	base = x.data;
+	state_changed = true;
+	status("Saved " + base_name(doc_path) + (nparts() > 32 ? " (parts 33-64 are not in .XGE files: export .SYX / .MID to keep them)" : ""));
+	return true;
+}
+
+bool editor::impl::cmd_save_as()
+{
+	if (!owner || !owner->on_file_dialog)
+		return false;
+	std::string initial = doc_path.empty() ? doc_source : doc_path;
+	initial = base_name(initial);
+	if (initial.find('.') != std::string::npos)
+		initial = initial.substr(0, initial.find_last_of('.'));
+	const editor::file_choice ch = owner->on_file_dialog(true, "Save As", file_types(), initial);
+	if (ch.path.empty())
+		return false;
+	std::string path = ch.path;
+	std::string ext = ext_of(path);
+	static const std::set<std::string> known = { ".xge", ".xgp", ".xgd", ".xgf", ".mid", ".midi", ".syx" };
+	if (!known.count(ext)) {
+		const std::string chosen = file_types()[size_t(std::clamp(ch.filter, 0, int(file_types().size()) - 1))].second.substr(1);
+		path += upper(chosen);
+		ext = chosen;
+	}
+	if (ext != ".xge")
+		return save_other(path, ext);
+	doc_path = path;
+	doc_name = base_name(path);
+	doc_source.clear();
+	const bool ok = cmd_save();
+	if (ok)
+		add_recent(path);
+	return ok;
+}
+
+bool editor::impl::save_other(const std::string &path, const std::string &ext)
+{
+	const std::string name = base_name(path);
+	bytes out;
+	std::string msg;
+	if (ext == ".xgp") {
+		out = make_xgp(x, sel);
+		msg = fmt("Saved part %d to %s", sel + 1, name.c_str());
+	} else if (ext == ".xgd") {
+		out = make_xgd(x, sel);
+		if (out.empty()) {
+			status("The selected part is not a drum part (its MODE must be DRS1-4)");
+			return false;
+		}
+		msg = fmt("Saved part %d and its drum setup to %s", sel + 1, name.c_str());
+	} else if (ext == ".xgf") {
+		out = make_xgf(x);
+		msg = "Saved the effects to " + name;
+	} else {
+		const messages ms = x.bulk_messages(send_opts());
+		if (ext == ".syx") {
+			out = join(ms);
+			msg = fmt("Saved %d SysEx messages to %s", int(ms.size()), name.c_str());
+		} else {
+			const size_t dot = name.find_last_of('.');
+			out = smf_with_sysex(ms, dot == std::string::npos ? name : name.substr(0, dot));
+			msg = "Saved the setup to " + name;
+		}
+	}
+	if (!save_file(path, out)) {
+		status("Could not save " + path);
+		return false;
+	}
+	add_recent(path);
+	status(msg);
+	return true;
+}
+
+void editor::impl::cmd_export()
+{
+	if (!owner || !owner->on_file_dialog)
+		return;
+	std::string initial = base_name(doc_path.empty() ? (doc_source.empty() ? "setup" : doc_source) : doc_path);
+	if (initial.find('.') != std::string::npos)
+		initial = initial.substr(0, initial.find_last_of('.'));
+	const editor::file_choice ch =
+	    owner->on_file_dialog(true, "Export", { { "SysEx (*.syx)", "*.syx" }, { "MIDI file (*.mid)", "*.mid" } }, initial);
+	if (ch.path.empty())
+		return;
+	std::string path = ch.path, ext = ext_of(path);
+	if (ext != ".syx" && ext != ".mid" && ext != ".midi") {
+		ext = ch.filter == 1 ? ".mid" : ".syx";
+		path += ext;
+	}
+	save_other(path, ext);
+}
+
+void editor::impl::batch_menu(ctrl *c)
+{
+	open_popup({ { "Convert a folder of .XGE files to .syx...", [this] { batch(".syx"); } },
+	             { "Convert a folder of .XGE files to .mid...", [this] { batch(".mid"); } } },
+	           c ? c->x : 400, c ? c->y + c->h + 1 : 57, 0);
+}
+
+void editor::impl::batch(const std::string &ext)
+{
+	if (!owner || !owner->on_folder_dialog)
+		return;
+	const std::string folder = owner->on_folder_dialog("Choose a folder of .XGE files (sub-folders are included)");
+	if (folder.empty())
+		return;
+	namespace fs = std::filesystem;
+	int done = 0, failed = 0;
+	std::error_code ec;
+	for (fs::recursive_directory_iterator it(fs::path(std::u8string(folder.begin(), folder.end())), fs::directory_options::skip_permission_denied, ec), end;
+	     it != end; it.increment(ec)) {
+		if (ec)
+			break;
+		if (!it->is_regular_file(ec) || lower(u8s(it->path().extension())) != ".xge")
+			continue;
+		const std::string src = u8s(it->path());
+		bytes raw;
+		if (!load_file(src, raw) || raw.size() < size_t(PART_EXT_OFS + PART_COUNT * PART_EXT_SIZE)) {
+			failed++;
+			continue;
+		}
+		image f(raw.size() == size_t(EXPECTED_SIZE) ? widen(raw) : raw);
+		send_options o = send_opts();
+		o.part_count = std::min(o.part_count, PART_COUNT);   // a file has 32 parts
+		const messages ms = f.bulk_messages(o);
+		fs::path dst = it->path();
+		dst.replace_extension(ext);
+		const bytes out = ext == ".syx" ? join(ms) : smf_with_sysex(ms, u8s(it->path().stem()));
+		save_file(u8s(dst), out) ? done++ : failed++;
+	}
+	status(fmt("Batch: %d file(s) converted to %s", done, ext.c_str()) + (failed ? fmt(", %d failed", failed) : ""));
+}
+
+// ====================================================================== Voice List
+
+namespace {
+
+const char *const GM_FAMILIES[16] = { "Piano", "Chromatic Perc.", "Organ", "Guitar", "Bass", "Strings", "Ensemble",
+                                      "Brass", "Reed", "Pipe", "Synth Lead", "Synth Pad", "Synth Effects", "Ethnic",
+                                      "Percussive", "Sound Effects" };
+const char *const ADD_MARK = "#d65cc8";
+const std::pair<const char *, const char *> ORIGIN_COLOURS[] = {
+	{ "MU80", "#62d26f" }, { "MU90", "#4fc9e8" }, { "MU100", "#d65cc8" }, { "MU128", "#f0a14a" }, { "MU1000/2000", "#e8d84f" } };
+const char *const FAV_LABEL = "\xE2\x98\x85 Favorites";
+constexpr float TYPE_BOX[4] = { 6, 22, 108, 98 }, INFO_BOX[4] = { 6, 103, 108, 254 }, CAT_BOX[4] = { 113, 22, 272, 254 },
+                VOICE_BOX[4] = { 277, 22, 434, 254 }, FAVONLY_BOX[4] = { 168, 5.5f, 230, 18 };
+constexpr float RH = 9.6f;
+
+int visible(const float *box) { return int((box[3] - box[1] - 4) / RH); }
+
+std::string norm(const std::string &t)
+{
+	std::string o;
+	for (unsigned char c : t)
+		if (std::isalnum(c))
+			o += char(std::tolower(c));
+		else if (c >= 0x80)
+			o += char(c);
+	return o;
+}
+
+std::string family(const editor::impl::ventry &e)
+{
+	if (e.msb == 0)
+		return GM_FAMILIES[std::clamp((e.prg - 1) / 8, 0, 15)];
+	switch (e.msb) {
+	case 64: return "sfx";
+	case 126: return "sfx kit";
+	case 127: return "drum kit";
+	case 48: return "exclusive";
+	default: return "";
+	}
+}
+
+} // namespace
+
+bool editor::impl::is_favorite(int msb, int lsb, int prg1) const
+{
+	const std::array<int, 3> k{ msb, msb == 127 ? 0 : lsb, prg1 };
+	return std::find(shared.favorites.begin(), shared.favorites.end(), k) != shared.favorites.end();
+}
+
+void editor::impl::toggle_favorite(int msb, int lsb, int prg1, const std::string &name)
+{
+	const std::array<int, 3> k{ msb, msb == 127 ? 0 : lsb, prg1 };
+	auto &f = shared.favorites;
+	auto it = std::find(f.begin(), f.end(), k);
+	if (it != f.end()) {
+		f.erase(it);
+		status("Removed " + (name.empty() ? std::string("voice") : name) + " from favorites");
+	} else {
+		f.push_back(k);
+		status("\xE2\x98\x85 Added " + (name.empty() ? std::string("voice") : name) + " to favorites");
+	}
+	shared.save();
+	if (br.open) {
+		const int t = br.type_i, c = br.cat_i;
+		browser_load();
+		br.type_i = std::min(t, int(br.types.size()) - 1);
+		if (br.type_i == 0)
+			br.cat_i = std::min(c, int(br.types[0].cats.size()) - 1);
+	}
+}
+
+void editor::impl::browser_load()
+{
+	const std::string set = voice_set();
+	const auto &banks = voice_banks(set);
+	br.info = false;
+	for (const bank &b : banks)
+		for (const voice &v : b.voices)
+			if (v.origin && *v.origin)
+				br.info = true;
+	std::set<std::array<int, 3>> base_set;
+	if (!br.info)
+		for (const bank &b : voice_banks("MU50"))
+			for (const voice &v : b.voices)
+				base_set.insert({ b.msb, b.lsb, v.prg });
+	br.mark_additions = set != "MU50";
+	auto marker = [&](int msb, int lsb, const voice &v, rgb &col, bool &has) {
+		has = false;
+		if (br.info) {
+			for (auto &oc : ORIGIN_COLOURS)
+				if (v.origin && std::string(v.origin) == oc.first) {
+					col = parse(oc.second);
+					has = true;
+				}
+		} else if (!base_set.count({ msb, lsb, v.prg })) {
+			col = parse(ADD_MARK);
+			has = true;
+		}
+	};
+	static const std::pair<const char *, std::vector<int>> TYPES[] = {
+		{ "Melody", { 0 } }, { "SFX", { 64 } }, { "Exclusive", { 48 } }, { "SFX Kit", { 126 } }, { "Drum Kit", { 127 } } };
+	br.types.clear();
+	for (auto &[label0, msbs] : TYPES) {
+		std::string label = label0;
+		if (label == "Exclusive") {
+			std::string id = model().id;
+			label = (id == "GENERIC_XG_16" ? std::string("XG") : id) + " Exclusive";
+		}
+		std::vector<ventry> entries;
+		for (const bank &b : banks) {
+			if (std::find(msbs.begin(), msbs.end(), b.msb) == msbs.end())
+				continue;
+			std::string t = b.title;
+			const size_t dash = t.find(" - ");
+			const std::string short_name = dash == std::string::npos ? t : t.substr(dash + 3);
+			for (const voice &v : b.voices) {
+				ventry e{ v.prg, b.lsb, b.msb, v.name, {}, false, short_name, v.elements };
+				marker(b.msb, b.lsb, v, e.mark, e.has_mark);
+				entries.push_back(e);
+			}
+		}
+		if (entries.empty())
+			continue;
+		std::sort(entries.begin(), entries.end(), [](const ventry &a, const ventry &b) {
+			return std::tie(a.prg, a.lsb, a.msb, a.name) < std::tie(b.prg, b.lsb, b.msb, b.name);
+		});
+		vtype vt;
+		vt.label = label;
+		vt.msbs = msbs;
+		if (msbs[0] == 0) {
+			vt.cats.assign(GM_FAMILIES, GM_FAMILIES + 16);
+			for (const ventry &e : entries)
+				vt.by_cat[std::clamp((e.prg - 1) / 8, 0, 15)].push_back(e);
+		} else {
+			std::vector<std::string> names;
+			for (const ventry &e : entries)
+				if (std::find(names.begin(), names.end(), e.bank) == names.end())
+					names.push_back(e.bank);
+			if (names.size() > 1) {
+				vt.cats = names;
+				for (const ventry &e : entries)
+					vt.by_cat[int(std::find(names.begin(), names.end(), e.bank) - names.begin())].push_back(e);
+			} else {
+				vt.cats = { "All" };
+				vt.by_cat[0] = entries;
+			}
+		}
+		br.types.push_back(std::move(vt));
+	}
+	// favorites that exist on this model, grouped by voice type
+	std::vector<std::pair<std::string, ventry>> favs;
+	for (const auto &f : shared.favorites)
+		for (const vtype &t : br.types) {
+			bool found = false;
+			for (auto &[ci, lst] : t.by_cat) {
+				for (const ventry &e : lst)
+					if (e.msb == f[0] && (e.msb == 127 ? 0 : e.lsb) == f[1] && e.prg == f[2]) {
+						favs.push_back({ t.label, e });
+						found = true;
+						break;
+					}
+				if (found)
+					break;
+			}
+			if (found)
+				break;
+		}
+	vtype fv;
+	fv.label = FAV_LABEL;
+	fv.cats = { "All" };
+	for (const vtype &t : br.types)
+		for (auto &fe : favs)
+			if (fe.first == t.label) {
+				fv.cats.push_back(t.label);
+				break;
+			}
+	if (!favs.empty())
+		for (auto &fe : favs)
+			fv.by_cat[0].push_back(fe.second);
+	for (size_t i = 1; i < fv.cats.size(); i++)
+		for (auto &fe : favs)
+			if (fe.first == fv.cats[i])
+				fv.by_cat[int(i)].push_back(fe.second);
+	br.types.insert(br.types.begin(), std::move(fv));
+	br.res_key.clear();
+}
+
+void editor::impl::browser_open()
+{
+	br.open = true;
+	br.search = false;
+	popups.clear();
+	browser_sync();
+	state_changed = true;
+}
+
+void editor::impl::browser_sync()
+{
+	browser_load();
+	const int msb = pget(1, sel), lsb = pget(2, sel), prg = pget(3, sel);
+	for (size_t ti = 0; ti < br.types.size(); ti++) {
+		const vtype &t = br.types[ti];
+		if (std::find(t.msbs.begin(), t.msbs.end(), msb) == t.msbs.end())
+			continue;
+		br.type_i = int(ti);
+		for (auto &[ci, lst] : t.by_cat)
+			for (size_t i = 0; i < lst.size(); i++)
+				if (lst[i].prg == prg + 1 && (lst[i].lsb == lsb || msb == 127)) {
+					br.cat_i = ci;
+					br.voice_scroll = std::max(0, int(i) - visible(VOICE_BOX) / 2);
+					br.cat_scroll = std::max(0, ci - visible(CAT_BOX) + 1);
+					return;
+				}
+		if (msb == 0)
+			br.cat_i = prg / 8;
+		break;
+	}
+	br.voice_scroll = 0;
+}
+
+const std::vector<editor::impl::ventry> &editor::impl::browser_results()
+{
+	const std::string key = br.query + "|" + model().id;
+	if (br.res_key == key)
+		return br.res;
+	std::vector<std::string> words;
+	{
+		std::string w;
+		for (char c : br.query + " ") {
+			if (c == ' ') {
+				if (!norm(w).empty())
+					words.push_back(norm(w));
+				w.clear();
+			} else {
+				w += c;
+			}
+		}
+	}
+	br.res.clear();
+	for (const vtype &t : br.types) {
+		if (t.msbs.empty())
+			continue;   // favorites repeat voices listed elsewhere
+		for (auto &[ci, lst] : t.by_cat)
+			for (const ventry &e : lst) {
+				const std::string gm = e.msb == 0 ? gm_name(e.prg - 1) : "";
+				const std::string hay = norm(e.name) + " " + norm(e.bank) + " " + norm(family(e)) + " " + norm(gm);
+				bool all = true;
+				for (const std::string &w : words)
+					all &= hay.find(w) != std::string::npos;
+				if (all)
+					br.res.push_back(e);
+			}
+	}
+	br.res_key = key;
+	return br.res;
+}
+
+std::vector<editor::impl::ventry> editor::impl::browser_entries()
+{
+	if (br.types.empty())
+		return {};
+	std::vector<ventry> ent;
+	if (!br.query.empty()) {
+		ent = browser_results();
+	} else {
+		auto it = br.types[size_t(br.type_i)].by_cat.find(br.cat_i);
+		if (it != br.types[size_t(br.type_i)].by_cat.end())
+			ent = it->second;
+	}
+	if (shared.fav_only)
+		ent.erase(std::remove_if(ent.begin(), ent.end(), [this](const ventry &e) { return !is_favorite(e.msb, e.lsb, e.prg); }),
+		          ent.end());
+	return ent;
+}
+
+void editor::impl::browser_draw()
+{
+	if (!br.open)
+		return;
+	if (!br.query.empty())
+		browser_results();
+	const float X = BX, Y = BY;
+	auto R = [&](float x0, float y0, float x1, float y1, float r, ImU32 fill, ImU32 out = 0) {
+		g.rrect(X + x0, Y + y0, X + x1, Y + y1, r, fill, out);
+	};
+	auto T = [&](float x, float y, const std::string &t, ImU32 c, float size = 6.6f, anchor an = A_W, bool bold = false,
+	             bool mono = false) { g.text(X + x, Y + y, t, c, size, an, bold, mono); };
+	// a shadow, then the window
+	g.rrect(X + 1.5f, Y + 2.5f, X + BW + 1.5f, Y + BH + 2.5f, 6, col("#000000", 0.45f));
+	R(0, 0, BW, BH, 5, col(th.PANEL), col(th.ACCENT, 0.6f));
+	T(8, 12, "Voice List", col(th.TITLE), 9.5f, A_W, true);
+	T(78, 12.5f, model().name, col(th.DIM), 6.2f);
+	const float sx0 = VOICE_BOX[0], sx1 = VOICE_BOX[2];
+	T(sx0 - 3, 12.5f, "SEARCH", col(!br.query.empty() || br.search ? th.LCD : th.DIM), 5.8f, A_E, true);
+	{
+		const bool on = shared.fav_only, hov = br.hover_kind == "favonly";
+		R(FAVONLY_BOX[0], FAVONLY_BOX[1], FAVONLY_BOX[2], FAVONLY_BOX[3], 2.5f,
+		  col(on ? th.LCD : (hov ? th.SEL : parse("#252a31"))), col(on || hov ? th.LCD : parse("#2f353d")));
+		T((FAVONLY_BOX[0] + FAVONLY_BOX[2]) / 2, (FAVONLY_BOX[1] + FAVONLY_BOX[3]) / 2, "\xE2\x98\x85 FAVS ONLY",
+		  on ? col("#0d100b") : col(th.TEXT), 5.8f, A_CENTER, true);
+	}
+	// the search field
+	R(sx0, 5.5f, sx1, 18, 1.5f, col(th.LCD_BG), col(br.search ? th.LCD : th.LCD_EDGE));
+	{
+		const std::string q = br.query;
+		T(sx0 + 3, 11.75f, g.fit(q, 7, sx1 - sx0 - 8, false, true), col(th.LCD), 7, A_W, false, true);
+		if (br.search && std::fmod(now_s(), 1.0) < 0.6) {
+			const float cx = sx0 + 3 + std::min(g.text_width(q, 7, false, true), sx1 - sx0 - 8) + 0.6f;
+			g.rect(X + cx, Y + 7.5f, X + cx + 0.5f, Y + 16, col(th.LCD));
+		}
+		if (q.empty() && !br.search)
+			T(sx0 + 3, 11.75f, "Ctrl+F to search", col(th.LCD_FAINT), 6.2f);
+	}
+	const int msb = pget(1, sel), lsb = pget(2, sel), prg = pget(3, sel);
+	const bool searching = !br.query.empty();
+	struct row { std::string text; std::optional<rgb> color; std::optional<rgb> mark; bool current; std::string right; };
+	auto list_box = [&](const float *box, const std::vector<row> &rows, int selected, int scroll, const std::string &hk) {
+		const float x0 = box[0], y0 = box[1], x1 = box[2], y1 = box[3];
+		R(x0, y0, x1, y1, 3, col(th.LCD_BG), col(th.LCD_EDGE));
+		const int n = visible(box);
+		for (int k = 0; k < n; k++) {
+			const int i = k + scroll;
+			if (i >= int(rows.size()))
+				break;
+			const row &r = rows[size_t(i)];
+			const float ry0 = y0 + 2 + k * RH, ry1 = ry0 + RH - 0.6f, ym = (ry0 + ry1) / 2;
+			ImU32 tc;
+			if (i == selected) {
+				R(x0 + 2, ry0, x1 - 7, ry1, 1.5f, col(th.LCD));
+				tc = col("#0d100b");
+			} else if (br.hover_kind == hk && br.hover_i == i) {
+				R(x0 + 2, ry0, x1 - 7, ry1, 1.5f, col(th.SEL));
+				tc = col(th.TEXT);
+			} else {
+				tc = col(r.color ? *r.color : th.LCD);
+			}
+			if (r.current && i != selected) {
+				R(x0 + 2, ry0, x1 - 7, ry1, 1.5f, 0, col(th.ACCENT));
+				tc = col(th.ACCENT);
+			}
+			if (r.mark)
+				g.rect(X + x0 + 4, Y + ry0 + 2.2f, X + x0 + 8.4f, Y + ry1 - 2, col(*r.mark));
+			float rx = x1 - 9;
+			if (!r.right.empty()) {
+				const bool star = r.right.size() >= 3 && r.right.compare(r.right.size() - 3, 3, "\xE2\x98\x85") == 0;
+				std::string code = star ? r.right.substr(0, r.right.size() - 3) : r.right;
+				while (!code.empty() && code.back() == ' ')
+					code.pop_back();
+				if (star) {
+					T(rx, ym, "\xE2\x98\x85", i == selected ? col("#0d100b") : col(th.ACCENT), 6.4f, A_E);
+					rx -= 9;
+				}
+				if (!code.empty()) {
+					T(rx, ym, code, i == selected ? col("#0d100b") : col(th.LCD_DIM), 5.6f, A_E, false, true);
+					rx -= g.text_width(code, 5.6f, false, true) + 3;
+				}
+			}
+			T(x0 + 11, ym, g.fit(r.text, 6.6f, rx - x0 - 12), tc);
+		}
+		if (rows.empty() && searching && hk == "voice" && !shared.fav_only)
+			T((x0 + x1) / 2, y0 + 14, "no matches", col(th.LCD_DIM), 6.4f, A_CENTER);
+		if (int(rows.size()) > n) {
+			const float tr0 = y0 + 3, tr1 = y1 - 3;
+			const float h = std::max(8.0f, (tr1 - tr0) * n / float(rows.size()));
+			const float top = tr0 + (tr1 - tr0 - h) * scroll / float(std::max(1, int(rows.size()) - n));
+			R(x1 - 5, tr0, x1 - 2.5f, tr1, 1.2f, col(mix(th.LCD_BG, th.LCD, 0.12f)));
+			R(x1 - 5, top, x1 - 2.5f, top + h, 1.2f, col(th.LCD_DIM));
+		}
+	};
+	// voice types
+	std::vector<row> rows;
+	for (const vtype &t : br.types)
+		rows.push_back({ t.label, searching ? std::optional<rgb>(th.LCD_FAINT) : std::nullopt, std::nullopt,
+		                 std::find(t.msbs.begin(), t.msbs.end(), msb) != t.msbs.end(), "" });
+	list_box(TYPE_BOX, rows, searching ? -1 : br.type_i, 0, "type");
+	// categories
+	rows.clear();
+	int cur_cat = -1;
+	if (!br.types.empty()) {
+		const vtype &t = br.types[size_t(br.type_i)];
+		if (std::find(t.msbs.begin(), t.msbs.end(), msb) != t.msbs.end())
+			for (auto &[ci, lst] : t.by_cat)
+				for (const ventry &e : lst)
+					if (e.prg == prg + 1 && (e.lsb == lsb || msb == 127))
+						cur_cat = ci;
+		for (size_t i = 0; i < t.cats.size(); i++)
+			rows.push_back({ t.cats[i], (t.by_cat.count(int(i)) && !searching) ? std::nullopt : std::optional<rgb>(th.LCD_FAINT),
+			                 std::nullopt, int(i) == cur_cat && !searching, "" });
+	}
+	list_box(CAT_BOX, rows, searching ? -1 : br.cat_i, br.cat_scroll, "cat");
+	const std::vector<ventry> ent = browser_entries();
+	if (searching) {
+		const int n = int(ent.size());
+		R(CAT_BOX[0] + 10, CAT_BOX[3] - 26, CAT_BOX[2] - 10, CAT_BOX[3] - 8, 3, col(th.PANEL), col(th.LCD_EDGE));
+		T((CAT_BOX[0] + CAT_BOX[2]) / 2, CAT_BOX[3] - 17,
+		  fmt("%d match%s for \xE2\x80\x9C", n, n != 1 ? "es" : "") + br.query + "\xE2\x80\x9D", col(th.LCD), 6.2f, A_CENTER);
+	}
+	// voices
+	rows.clear();
+	for (const ventry &e : ent)
+		rows.push_back({ (e.el >= 2 ? "\xE2\x96\xAA " : "") + e.name, std::nullopt,
+		                 (br.mark_additions || br.info) && e.has_mark ? std::optional<rgb>(e.mark) : std::nullopt,
+		                 e.msb == msb && e.prg == prg + 1 && (e.lsb == lsb || msb == 127),
+		                 (searching ? fmt("%d/%d/%d", e.msb, e.lsb, e.prg) : std::string()) +
+		                     (is_favorite(e.msb, e.lsb, e.prg) ? " \xE2\x98\x85" : "") });
+	list_box(VOICE_BOX, rows, -1, br.voice_scroll, "voice");
+	const float vx = (VOICE_BOX[0] + VOICE_BOX[2]) / 2, vy = VOICE_BOX[1];
+	if (ent.empty() && shared.fav_only && (searching || !br.types[size_t(br.type_i)].msbs.empty())) {
+		T(vx, vy + 16, "No favorites here.", col(th.LCD_DIM), 6.2f, A_CENTER);
+		T(vx, vy + 25, "\xE2\x98\x85 FAVS ONLY is on.", col(th.LCD_DIM), 6.2f, A_CENTER);
+	} else if (ent.empty() && !searching && !br.types.empty() && br.types[size_t(br.type_i)].msbs.empty()) {
+		const char *lines[] = { "No favorites yet.", "", "Right-click a voice (or", "Ctrl+D for the part's", "voice) to add it here." };
+		for (int k = 0; k < 5; k++)
+			T(vx, vy + 16 + k * 9, lines[k], col(th.LCD_DIM), 6.2f, A_CENTER);
+	}
+	// part info
+	{
+		const float x0 = INFO_BOX[0], y0 = INFO_BOX[1], x1 = INFO_BOX[2], y1 = INFO_BOX[3];
+		R(x0, y0, x1, y1, 3, col(th.LCD_BG), col(th.LCD_EDGE));
+		T(x0 + 6, y0 + 9, fmt("PART %d", sel + 1), col(th.TEXT), 7.2f, A_W, true);
+		T(x1 - 6, y0 + 9, "CH " + ch_text(sel), col(th.DIM), 6.4f, A_E);
+		T(x0 + 6, y0 + 22, g.fit(upper(voice_name(sel)), 7.6f, x1 - x0 - 10, false, true),
+		  col(part_tweaked(sel) ? th.ACCENT : th.LCD), 7.6f, A_W, false, true);
+		const std::pair<const char *, int> kv[3] = { { "MSB", msb }, { "LSB", lsb }, { "PRG", prg + 1 } };
+		for (int i = 0; i < 3; i++) {
+			T(x0 + 6, y0 + 36 + i * 10, kv[i].first, col(th.DIM), 6.2f);
+			T(x1 - 6, y0 + 36 + i * 10, fmt_int(kv[i].second), col(th.LCD), 6.6f, A_E, false, true);
+		}
+		float y = y0 + 74;
+		for (const char *line : { "Click a voice to assign", "it to the selected part.", "Right-click  \xE2\x98\x85 favorite",
+		                          "Your keys play notes here.", "Ctrl+F or click the search", "field to type a search.",
+		                          "\xE2\x86\x91 / \xE2\x86\x93  step through voices", "Enter  pick first match",
+		                          "Esc  clear / hide" }) {
+			T(x0 + 6, y, line, col(th.DIM), 5.9f);
+			y += 8.5f;
+		}
+	}
+	// legend + hide
+	const float ly = 266;
+	struct leg { std::string glyph, label; std::optional<rgb> c; };
+	std::vector<leg> items;
+	if (br.info) {
+		items.push_back({ "\xE2\x96\xAA", "2 ELEMENTS", std::nullopt });
+		items.push_back({ "", "XG", th.LCD_DIM });
+		std::set<std::string> used;
+		for (const bank &b : voice_banks(voice_set()))
+			for (const voice &v : b.voices)
+				if (v.origin)
+					used.insert(v.origin);
+		for (auto &oc : ORIGIN_COLOURS)
+			if (used.count(oc.first)) {
+				std::string l = oc.first;
+				if (l == "MU1000/2000")
+					l = "MU1000/2K";
+				items.push_back({ "", l, parse(oc.second) });
+			}
+	} else {
+		items.push_back({ "", "XG STANDARD", th.LCD_DIM });
+		if (br.mark_additions)
+			items.push_back({ "", std::string(model().id) + " ADDITION", parse(ADD_MARK) });
+	}
+	float lx = 10;
+	for (const leg &l : items) {
+		if (l.c)
+			g.rect(X + lx, Y + ly - 2.5f, X + lx + 5, Y + ly + 2.5f, col(*l.c));
+		else
+			T(lx + 2.5f, ly, l.glyph, col(th.LCD), 6.4f, A_CENTER);
+		T(lx + 8, ly, l.label, col(th.DIM), 5.6f);
+		lx += 15 + float(l.label.size()) * 4.1f;
+	}
+	g.rect(X + BW - 74, Y + ly - 3, X + BW - 69, Y + ly + 2, 0, col(th.ACCENT));
+	T(BW - 66, ly, "CURRENT VOICE", col(th.DIM), 5.6f);
+	const bool hh = br.hover_kind == "hide";
+	R(BW / 2 - 22, 274, BW / 2 + 22, 286, 2.5f, col(hh ? th.SEL : parse("#252a31")), col(hh ? th.LCD : parse("#2f353d")));
+	T(BW / 2, 280, "HIDE", col(th.TEXT), 6.4f, A_CENTER, true);
+}
+
+bool editor::impl::browser_hit(float bx, float by, std::string &kind, int &i)
+{
+	const float x = bx - BX, y = by - BY;
+	auto row_at = [&](const float *box, int scroll, int count) {
+		if (!(box[0] <= x && x <= box[2] - 6 && box[1] + 2 <= y && y <= box[3] - 2))
+			return -1;
+		const int r = int((y - box[1] - 2) / RH) + scroll;
+		return r >= 0 && r < count ? r : -1;
+	};
+	kind.clear();
+	i = -1;
+	if ((i = row_at(TYPE_BOX, 0, int(br.types.size()))) >= 0) {
+		kind = "type";
+		return true;
+	}
+	const int ncat = br.types.empty() ? 0 : int(br.types[size_t(br.type_i)].cats.size());
+	if ((i = row_at(CAT_BOX, br.cat_scroll, ncat)) >= 0) {
+		kind = "cat";
+		return true;
+	}
+	if ((i = row_at(VOICE_BOX, br.voice_scroll, int(browser_entries().size()))) >= 0) {
+		kind = "voice";
+		return true;
+	}
+	i = 0;
+	if (BW / 2 - 22 <= x && x <= BW / 2 + 22 && 274 <= y && y <= 286) {
+		kind = "hide";
+		return true;
+	}
+	if (FAVONLY_BOX[0] <= x && x <= FAVONLY_BOX[2] && FAVONLY_BOX[1] <= y && y <= FAVONLY_BOX[3]) {
+		kind = "favonly";
+		return true;
+	}
+	if (VOICE_BOX[0] <= x && x <= VOICE_BOX[2] && 5.5f <= y && y <= 18) {
+		kind = "search";
+		return true;
+	}
+	i = -1;
+	return false;
+}
+
+void editor::impl::browser_click(float bx, float by)
+{
+	std::string kind;
+	int i;
+	if (!browser_hit(bx, by, kind, i)) {
+		br.search = false;
+		return;
+	}
+	if (kind == "search") {
+		all_keys_off();
+		br.search = true;
+		return;
+	}
+	br.search = false;
+	if ((kind == "type" || kind == "cat") && !br.query.empty())
+		br.query.clear();
+	if (kind == "type") {
+		br.type_i = i;
+		br.cat_scroll = br.voice_scroll = 0;
+		const auto &bc = br.types[size_t(i)].by_cat;
+		br.cat_i = bc.empty() ? 0 : bc.begin()->first;
+	} else if (kind == "cat") {
+		br.cat_i = i;
+		br.voice_scroll = 0;
+	} else if (kind == "voice") {
+		const std::vector<ventry> ent = browser_entries();
+		const ventry &e = ent[size_t(i)];
+		begin_edit();
+		assign_live(e.msb, e.msb == 127 ? 0 : e.lsb, e.prg - 1);
+		end_edit();
+	} else if (kind == "hide") {
+		br.open = false;
+		state_changed = true;
+	} else if (kind == "favonly") {
+		shared.fav_only = !shared.fav_only;
+		shared.save();
+		br.voice_scroll = 0;
+	}
+}
+
+void editor::impl::browser_right(float bx, float by)
+{
+	std::string kind;
+	int i;
+	if (browser_hit(bx, by, kind, i) && kind == "voice") {
+		const std::vector<ventry> ent = browser_entries();
+		const ventry &e = ent[size_t(i)];
+		toggle_favorite(e.msb, e.lsb, e.prg, e.name);
+	}
+}
+
+void editor::impl::browser_wheel(float bx, float, int steps)
+{
+	const float x = bx - BX;
+	const int d = -steps * 3;
+	if (x >= VOICE_BOX[0]) {
+		const int n = int(browser_entries().size()) - visible(VOICE_BOX);
+		br.voice_scroll = std::clamp(br.voice_scroll + d, 0, std::max(0, n));
+	} else if (x >= CAT_BOX[0] && !br.types.empty()) {
+		const int n = int(br.types[size_t(br.type_i)].cats.size()) - visible(CAT_BOX);
+		br.cat_scroll = std::clamp(br.cat_scroll + d, 0, std::max(0, n));
+	}
+}
+
+void editor::impl::browser_step(int d)
+{
+	const std::vector<ventry> ent = browser_entries();
+	if (ent.empty())
+		return;
+	const int msb = pget(1, sel), lsb = pget(2, sel), prg = pget(3, sel);
+	int idx = -1;
+	for (size_t i = 0; i < ent.size(); i++)
+		if (ent[i].msb == msb && ent[i].prg == prg + 1 && (ent[i].lsb == lsb || msb == 127)) {
+			idx = int(i);
+			break;
+		}
+	if (d == 0 && idx >= 0)
+		return;
+	const int i = std::clamp(idx >= 0 ? idx + d : 0, 0, int(ent.size()) - 1);
+	const int n = visible(VOICE_BOX);
+	if (i < br.voice_scroll)
+		br.voice_scroll = i;
+	else if (i >= br.voice_scroll + n)
+		br.voice_scroll = i - n + 1;
+	const ventry &e = ent[size_t(i)];
+	begin_edit();
+	assign_live(e.msb, e.msb == 127 ? 0 : e.lsb, e.prg - 1);
+	end_edit();
+}
+
+// Keys while the Voice List is open; true when it took the key
+bool editor::impl::browser_key(int vk, bool ctrl)
+{
+	if (ctrl && vk == 'F') {
+		all_keys_off();
+		br.search = true;
+		return true;
+	}
+	if (ctrl && vk == 'D') {
+		toggle_favorite(pget(1, sel), pget(2, sel), pget(3, sel) + 1, voice_name(sel));
+		return true;
+	}
+	if (vk == 0x09) {   // Tab
+		all_keys_off();
+		br.search = !br.search;
+		return true;
+	}
+	if (vk == 0x26 || vk == 0x28) {   // Up / Down
+		browser_step(vk == 0x26 ? -1 : 1);
+		return true;
+	}
+	if (br.search) {
+		if (vk == 0x08) {   // Backspace: one character (UTF-8 aware)
+			while (!br.query.empty() && (uint8_t(br.query.back()) & 0xC0) == 0x80)
+				br.query.pop_back();
+			if (!br.query.empty())
+				br.query.pop_back();
+			br.voice_scroll = 0;
+			return true;
+		}
+		if (vk == 0x0D) {   // Enter: the first match, and back to the piano
+			browser_step(0);
+			br.search = false;
+			return true;
+		}
+		if (vk == 0x1B) {
+			if (!br.query.empty()) {
+				br.query.clear();
+				browser_sync();
+			} else {
+				br.search = false;
+			}
+			return true;
+		}
+		return false;   // the characters come through chr()
+	}
+	if (vk == 0x1B) {
+		br.open = false;
+		state_changed = true;
+		return true;
+	}
+	return false;
 }
 
 } // namespace xge

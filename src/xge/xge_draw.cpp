@@ -82,9 +82,23 @@ void fonts::load(ImFontAtlas *atlas)
 		cfg.OversampleV = 1;
 		return atlas->AddFontFromFileTTF(path.c_str(), 16.0f, &cfg);
 	};
-	ui = add("segoeui.ttf");
-	bold = add("segoeuib.ttf");
-	mono = add("consola.ttf");
+	// Segoe UI Symbol fills in what the faces lack (stars, arrows, the element marker)
+	auto with_symbols = [&](ImFont *f) {
+		if (!f)
+			return f;
+		std::string path = std::string(windir) + "\\Fonts\\seguisym.ttf";
+		if (GetFileAttributesA(path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+			ImFontConfig cfg;
+			cfg.MergeMode = true;
+			cfg.OversampleH = 2;
+			cfg.OversampleV = 1;
+			atlas->AddFontFromFileTTF(path.c_str(), 16.0f, &cfg);
+		}
+		return f;
+	};
+	ui = with_symbols(add("segoeui.ttf"));
+	bold = with_symbols(add("segoeuib.ttf"));
+	mono = with_symbols(add("consola.ttf"));
 #else
 	// tests on other systems: DejaVu from XGE_TEST_FONTS (a folder), if set
 	if (const char *dir = std::getenv("XGE_TEST_FONTS")) {
