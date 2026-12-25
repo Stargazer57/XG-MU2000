@@ -245,10 +245,11 @@ struct bind
 	std::string tip;
 	std::vector<std::string> choices;
 	std::function<std::vector<int>()> offs;       // file offsets (none: an editor setting)
-	std::function<int()> hi_fn;
+	std::function<int()> hi_fn, lo_fn;
 	bool effect_param = false;
 
 	int hi_now() const { return hi_fn ? hi_fn() : hi; }
+	int lo_now() const { return lo_fn ? lo_fn() : lo; }
 	std::string text() const
 	{
 		if (!enabled())
@@ -515,6 +516,94 @@ struct editor::impl
 				return { msb, lsb, fmt("%s (%d)", e.name, lsb), e.layout };
 		return { msb, lsb, fmt("TYPE %02X/%02X", msb, lsb), -1 };
 	}
+	struct bounds { int lo = 0, hi = 127; bool ms = false; };
+	// Raw range of effect parameter i, read from its range text in the effect lists
+	bounds effect_param_bounds(int i) const
+	{
+		bounds bd;
+		const type_entry t = effect_type_entry();
+		if (t.layout < 0)
+			return bd;
+		const auto &lay = effect_layout(t.layout);
+		if (i >= int(lay.size()) || !lay[size_t(i)].range)
+			return bd;
+		return param_bounds(lay[size_t(i)].range, x.is_wide(effect, i));
+	}
+	static bounds param_bounds(const std::string &r, bool wide)
+	{
+		bounds bd;
+		auto num = [](const std::string &s, size_t &p, double &v) {
+			char *end;
+			v = strtod(s.c_str() + p, &end);
+			const size_t q = size_t(end - s.c_str());
+			if (q == p)
+				return false;
+			p = q;
+			return true;
+		};
+		size_t p = 0;
+		double a, b;
+		// "0.1-1486 ms": a delay time, 14-bit in 0.1 ms steps
+		if (wide && r.compare(0, 4, "0.1-") == 0 && r.size() > 3 && r.compare(r.size() - 3, 3, " ms") == 0) {
+			p = 4;
+			if (num(r, p, b) && b >= 300) {   // the delay family (0.1 ms steps); shorter ones are tables
+				bd.lo = 1;
+				bd.hi = int(std::lround(b * 10));
+				bd.ms = true;
+				return bd;
+			}
+		}
+		// "0-127", "1-62", "0-127 (Yamaha table)", "0-127, mild-sharp": the numbers themselves
+		p = 0;
+		if (!r.empty() && std::isdigit((unsigned char)r[0]) && num(r, p, a) && p < r.size() && r[p] == '-' &&
+		    r.find('.') == std::string::npos) {
+			p++;
+			if (num(r, p, b) && (p == r.size() || r[p] == ' ' || r[p] == ',') &&
+			    (p == r.size() || r[p] == ',' || r.compare(p, 2, " (") == 0)) {
+				bd.lo = int(a);
+				bd.hi = std::min(int(b), 127);
+				return bd;
+			}
+		}
+		// "-63...+63", "L63...R63", "D63>W ... W63": centred on 64
+		if (r == "-63...+63" || r == "L63...R63" || (r.size() > 3 && r.compare(r.size() - 2, 2, "63") == 0 && r.find("63>") == 1)) {
+			bd.lo = 1;
+			bd.hi = 127;
+			return bd;
+		}
+		// "-12...+12 dB", "-24...+24 semitones", "-50...+50 cents": centred on 64
+		if (!r.empty() && r[0] == '-') {
+			auto inum = [&r](size_t &q, double &v) {
+				size_t e = q;
+				while (e < r.size() && std::isdigit((unsigned char)r[e]))
+					e++;
+				if (e == q)
+					return false;
+				v = atof(r.substr(q, e - q).c_str());
+				q = e;
+				return true;
+			};
+			p = 1;
+			if (inum(p, a) && r.compare(p, 4, "...+") == 0) {
+				p += 4;
+				if (inum(p, b) && a == b && a <= 63) {
+					bd.lo = 64 - int(a);
+					bd.hi = 64 + int(a);
+					return bd;
+				}
+			}
+		}
+		// "Off / On", "L / R / C": one value per choice (not "4 / 6 / 8 / 10 / 12")
+		if (r.find(" / ") != std::string::npos && !std::isdigit((unsigned char)r[0])) {
+			int n = 1;
+			for (size_t q = 0; (q = r.find(" / ", q)) != std::string::npos; q += 3)
+				n++;
+			bd.hi = n - 1;
+			return bd;
+		}
+		return bd;   // 0-127
+	}
+
 	std::string effect_param_label(int i) const
 	{
 		const type_entry t = effect_type_entry();
@@ -910,7 +999,7 @@ struct value_ctrl : ctrl
 	{
 		if (!b.enabled())
 			return;
-		v = std::clamp(v, b.lo, b.hi_now());
+		v = std::clamp(v, b.lo_now(), b.hi_now());
 		if (v != b.get()) {
 			b.set(v);
 			a.changed();
@@ -934,7 +1023,7 @@ struct value_ctrl : ctrl
 	{
 		if (!dragging || !b.enabled())
 			return;
-		const float span = float(b.hi_now() - b.lo);
+		const float span = float(b.hi_now() - b.lo_now());
 		float sens = span > 60 ? span / 160.0f : span / 100.0f;
 		if (shift)
 			sens /= 6.0f;
@@ -952,7 +1041,7 @@ struct value_ctrl : ctrl
 		if (!b.enabled())
 			return;
 		a.begin_edit();
-		const int span = b.hi_now() - b.lo;
+		const int span = b.hi_now() - b.lo_now();
 		const int mult = (shift || span <= 200) ? 1 : span / 128;
 		apply(a, b.get() + steps * mult);
 		a.end_edit();
@@ -1030,9 +1119,10 @@ struct knob : value_ctrl
 			a.g.knob(cx, cy, r, -1, -1, 0, 0, a.th);
 			return;
 		}
-		const float span = float(std::max(1, b.hi_now() - b.lo));
-		const float frac = std::clamp(float(b.get() - b.lo) / span, 0.0f, 1.0f);
-		const float zero = (b.lo < 0 && 0 < b.hi_now()) ? float(-b.lo) / span : 0.0f;
+		const int lo = b.lo_now();
+		const float span = float(std::max(1, b.hi_now() - lo));
+		const float frac = std::clamp(float(b.get() - lo) / span, 0.0f, 1.0f);
+		const float zero = (lo < 0 && 0 < b.hi_now()) ? float(-lo) / span : 0.0f;
 		a.g.knob(cx, cy, r, std::min(zero, frac), std::max(zero, frac), frac,
 		         col(a.tweaked(b) ? a.th.ACCENT : a.th.LCD), a.th);
 	}
@@ -1921,7 +2011,7 @@ void editor::impl::open_entry(ctrl *c, bind *b)
 	entry.h = vb ? c->h : 12;
 	entry.x = c->x + c->w / 2 - entry.w / 2;
 	entry.y = c->y + c->h / 2 - entry.h / 2;
-	status(fmt("%s: type %d to %d, Enter to apply, Esc to cancel", c->tip.empty() ? "Value" : c->tip.c_str(), b->lo,
+	status(fmt("%s: type %d to %d, Enter to apply, Esc to cancel", c->tip.empty() ? "Value" : c->tip.c_str(), b->lo_now(),
 	           b->hi_now()));
 }
 
@@ -2250,7 +2340,10 @@ void editor::impl::build()
 		};
 		b.lo = 0;
 		b.hi = 127;
-		b.hi_fn = [this, i] { return x.is_wide(effect, i) ? 16383 : 127; };
+		// the raw range this type gives the parameter (14-bit values only for long delay times)
+		b.lo_fn = [this, i] { return effect_param_bounds(i).lo; };
+		b.hi_fn = [this, i] { return effect_param_bounds(i).hi; };
+		b.fmtf = [this, i](int v) { return effect_param_bounds(i).ms ? fmt("%.1f", v / 10.0) : fmt_int(v); };
 		b.tip = fmt("Effect parameter %d", i + 1);
 		b.effect_param = true;
 		b.offs = [this, i] {
