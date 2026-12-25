@@ -153,6 +153,7 @@ struct model_info
 	int drums;
 	bool exact, peq;
 	bool ins2;                  // Insertion Effect 2
+	bool ins4 = false;          // Insertion Effects 3 and 4 (MU1000 / MU2000)
 };
 
 const model_info MODELS[] = {
@@ -164,9 +165,9 @@ const model_info MODELS[] = {
 	{ "MU90", "MU90 / MU90R", 32, "MU90", "SW1000XG", true, true, 2, true, false, false },
 	{ "MU100", "MU100 / MU100R", 32, "MU100", "SW1000XG", true, true, 4, true, true, true },
 	{ "MU128", "MU128", 64, "MU128", "SW1000XG", true, true, 4, true, true, true },
-	{ "MU500", "MU500", 64, "MU2000", "MU2000", true, true, 4, false, true, true },
-	{ "MU1000", "MU1000", 64, "MU2000", "MU2000", true, true, 4, true, true, true },
-	{ "MU2000", "MU2000", 64, "MU2000", "MU2000", true, true, 4, true, true, true },
+	{ "MU500", "MU500", 64, "MU2000", "MU2000", true, true, 4, false, true, true, true },
+	{ "MU1000", "MU1000", 64, "MU2000", "MU2000", true, true, 4, true, true, true, true },
+	{ "MU2000", "MU2000", 64, "MU2000", "MU2000", true, true, 4, true, true, true, true },
 	{ "SW1000XG", "SW1000XG", 32, "SW1000XG", "SW1000XG", true, true, 4, true, true, true },
 };
 constexpr int MODEL_COUNT = int(sizeof(MODELS) / sizeof(MODELS[0]));
@@ -193,7 +194,20 @@ const rcv_switch RCV_SWITCHES[] = {
 const int EQ_BANDS[6][4] = { {}, { 0x01, 0x02, 0x03, 0x04 }, { 0x05, 0x06, 0x07, -1 }, { 0x09, 0x0A, 0x0B, -1 },
                              { 0x0D, 0x0E, 0x0F, -1 }, { 0x11, 0x12, 0x13, 0x14 } };
 
-const block EFFECTS[] = { block::reverb, block::chorus, block::variation, block::insertion, block::insertion2 };
+const block EFFECTS[] = { block::reverb, block::chorus, block::variation, block::insertion, block::insertion2,
+                          block::insertion3, block::insertion4 };
+
+// 0-3 for the insertion blocks, -1 for the others
+int ins_index(block b)
+{
+	switch (b) {
+	case block::insertion: return 0;
+	case block::insertion2: return 1;
+	case block::insertion3: return 2;
+	case block::insertion4: return 3;
+	default: return -1;
+	}
+}
 
 const char *effect_name(block b)
 {
@@ -203,6 +217,8 @@ const char *effect_name(block b)
 	case block::variation: return "variation";
 	case block::insertion: return "insertion";
 	case block::insertion2: return "insertion2";
+	case block::insertion3: return "insertion3";
+	case block::insertion4: return "insertion4";
 	default: return "";
 	}
 }
@@ -362,6 +378,17 @@ struct editor::impl
 	std::function<void()> pick_roms;
 	editor *owner = nullptr;        // for the host's dialogs
 
+	// a new effect type brings its own parameter values: ask the synth for them
+	struct {
+		bool want = false, waiting = false;
+		block b = block::reverb;
+		double at = 0, until = 0;
+	} dump;
+	message inbuf;
+	void request_effect_values(block b) { dump.want = true; dump.waiting = false; dump.b = b; dump.at = now_s() + 0.2; }
+	void poll_synth();
+	void take_effect_dump(const message &m);
+
 	// ---- the files
 	std::string doc_path;           // UTF-8; empty: untitled or imported
 	std::string doc_source;         // an imported .syx / .mid
@@ -429,12 +456,17 @@ struct editor::impl
 	int nparts() const { return std::min(PART_MAX, model().parts); }
 	int max_channel() const { return nparts() > 32 ? 63 : 31; }   // A1..D16, or A1..B16
 	int pages() const { return (nparts() + 15) / 16; }
+	bool effect_available(block e) const
+	{
+		const int k = ins_index(e);
+		return k < 0 || (k == 0 && model().ins) || (k == 1 && model().ins2) || (k >= 2 && model().ins4);
+	}
 	std::string effect_title(block e) const
 	{
 		if (e == block::insertion)
 			return model().ins2 ? "INSERTION 1" : "INSERTION";
-		if (e == block::insertion2)
-			return "INSERTION 2";
+		if (ins_index(e) > 0)
+			return fmt("INSERTION %d", ins_index(e) + 1);
 		return upper(effect_name(e));
 	}
 	std::string voice_set() const { return model().data; }
@@ -499,7 +531,7 @@ struct editor::impl
 	const effect_fields &eff() const { return fields_of(effect); }
 	std::string eff_cat() const
 	{
-		return effect == block::insertion || effect == block::insertion2 ? "variation" : effect_name(effect);
+		return ins_index(effect) >= 0 ? "variation" : effect_name(effect);
 	}
 
 	struct type_entry { int msb, lsb; std::string name; int layout; };
@@ -736,6 +768,7 @@ struct editor::impl
 		o.drums = opt.drums;
 		o.insertion = opt.insertion && model().ins;
 		o.insertion2 = opt.insertion && model().ins2;
+		o.insertion34 = opt.insertion && model().ins4;
 		o.part_count = nparts();
 		o.eq = model().eq;
 		o.drum_setups = model().drums;
@@ -2539,7 +2572,7 @@ void editor::impl::effect_select_menu(ctrl *c)
 {
 	std::vector<popup_item> items;
 	for (block e : EFFECTS)
-		if ((e != block::insertion || model().ins) && (e != block::insertion2 || model().ins2))
+		if (effect_available(e))
 			items.push_back({ effect_title(e), [this, e] { effect = e; state_changed = true; }, e == effect });
 	open_popup(std::move(items), c->x, c->y + c->h + 1, c->w);
 }
@@ -2556,6 +2589,8 @@ void editor::impl::effect_type_menu(ctrl *c)
 			x.set(e, type_addr + 1, lsb);
 			changed({ e, type_addr, 0 });
 			end_edit();
+			if (opt.live)
+				request_effect_values(e);
 		};
 	};
 	const auto &types = effect_types(fx_set(), eff_cat());
@@ -2609,7 +2644,7 @@ void editor::impl::set_model(int i)
 	model_i = std::clamp(i, 0, MODEL_COUNT - 1);
 	sel = std::min(sel, nparts() - 1);
 	part_page = sel / 16;
-	if (effect == block::insertion2 && !model().ins2)
+	if (!effect_available(effect))
 		effect = block::insertion;
 	if (effect == block::insertion && !model().ins)
 		effect = block::variation;
@@ -2800,7 +2835,8 @@ bool editor::impl::load_state(const std::vector<uint8_t> &blob)
 		return true;
 	};
 	bytes d, b, o;
-	auto ok_size = [](const bytes &v) { return v.size() == size_t(EXPECTED_SIZE) || v.size() == size_t(FULL_SIZE); };
+	// an .XGE image, or one with parts 33-64 (and later Insertion 3 / 4) after it
+	auto ok_size = [](const bytes &v) { return v.size() >= size_t(EXPECTED_SIZE) && v.size() <= size_t(FULL_SIZE); };
 	if (!take(d) || !take(b) || !ok_size(d) || !ok_size(b))
 		return false;
 	d = widen(std::move(d));                // states saved before parts 33-64 existed
@@ -2874,6 +2910,8 @@ void editor::frame(ImDrawList *dl, int w, int h, const sender &send)
 {
 	impl &a = *m;
 	a.pump(send);
+	if (send)
+		a.poll_synth();
 	if (!dl || w <= 0 || h <= 0)
 		return;
 	a.g.dl = dl;
@@ -4192,6 +4230,80 @@ bool editor::impl::browser_key(int vk, bool ctrl)
 		return true;
 	}
 	return false;
+}
+
+} // namespace xge
+
+namespace xge {
+
+// The synth's answers: after an effect type change, its own values for that
+// type's parameters (a real XG module resets them when the type changes)
+void editor::impl::poll_synth()
+{
+	editor *e = owner;
+	if (!e)
+		return;
+	const double t = now_s();
+	if (dump.want && !dump.waiting && q.empty() && t >= dump.at && e->on_ask) {
+		int hi = 0x02, mid = 0x01;
+		if (ins_index(dump.b) >= 0) {
+			hi = 0x03;
+			mid = ins_index(dump.b);
+		}
+		const uint8_t req[] = { 0xF0, 0x43, uint8_t(0x20 | (opt.device & 0x0F)), 0x4C, uint8_t(hi), uint8_t(mid), 0x00, 0xF7 };
+		if (e->on_ask(req, sizeof req)) {
+			dump.waiting = true;
+			dump.until = t + 1.5;
+		}
+	}
+	if (dump.waiting && t > dump.until)
+		dump.want = dump.waiting = false;   // no answer: keep what we have
+	if (!e->on_take)
+		return;
+	uint8_t v;
+	for (int n = 0; n < 8192 && e->on_take(v); n++) {
+		if (v == 0xF0)
+			inbuf.assign(1, 0xF0);
+		else if (!inbuf.empty() && v < 0xF8)   // (real-time bytes may sit inside SysEx)
+			inbuf.push_back(v);
+		if (v == 0xF7 && !inbuf.empty()) {
+			take_effect_dump(inbuf);
+			inbuf.clear();
+		}
+		if (inbuf.size() > 4096)
+			inbuf.clear();
+	}
+}
+
+void editor::impl::take_effect_dump(const message &m)
+{
+	if (!dump.waiting || m.size() < 11 || m[1] != 0x43 || (m[2] & 0xF0) != 0x00 || m[3] != 0x4C)
+		return;
+	const int hi = m[6], mid = m[7];
+	const bool match = ins_index(dump.b) >= 0 ? (hi == 3 && mid == ins_index(dump.b)) : (hi == 2 && mid == 1);
+	if (!match)
+		return;
+	image tmp(x.data);
+	if (!apply_xg_sysex(tmp, m))
+		return;
+	// only the parameters of the effect whose type changed
+	const effect_fields &f = fields_of(dump.b);
+	bool any = false;
+	for (size_t i = 0; i < f.params.size(); i++) {
+		const int ad = f.params[i];
+		for (int k = 0; k < (int(i) < f.wide ? 2 : 1); k++) {
+			const int o = x.offset(dump.b, ad + k);
+			if (o >= 0 && x.data[size_t(o)] != tmp.data[size_t(o)]) {
+				x.data[size_t(o)] = tmp.data[size_t(o)];
+				any = true;
+			}
+		}
+	}
+	dump.want = dump.waiting = false;
+	if (any) {
+		state_changed = true;
+		dirty = true;
+	}
 }
 
 } // namespace xge

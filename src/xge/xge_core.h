@@ -68,12 +68,15 @@ constexpr int INSERTION2_OFS      = 0x25F0;
 constexpr int PART_MAX        = 64;
 constexpr int EXTRA_PART_OFS  = EXPECTED_SIZE;
 constexpr int EXTRA_EXT_OFS   = EXTRA_PART_OFS + (PART_MAX - PART_COUNT) * PART_SIZE;
-constexpr int FULL_SIZE       = EXTRA_EXT_OFS + (PART_MAX - PART_COUNT) * PART_EXT_SIZE;
+// Insertion Effects 3 and 4 (MU1000 / MU2000, XG 03 02 / 03 03): after parts 33-64, same 24-byte layout
+constexpr int INSERTION3_OFS  = EXTRA_EXT_OFS + (PART_MAX - PART_COUNT) * PART_EXT_SIZE;
+constexpr int INSERTION4_OFS  = INSERTION3_OFS + 24;
+constexpr int FULL_SIZE       = INSERTION4_OFS + 24;
 
 inline int part_record_ofs(int p) { return p < PART_COUNT ? PART_OFS + p * PART_SIZE : EXTRA_PART_OFS + (p - PART_COUNT) * PART_SIZE; }
 inline int part_ext_ofs(int p) { return p < PART_COUNT ? PART_EXT_OFS + p * PART_EXT_SIZE : EXTRA_EXT_OFS + (p - PART_COUNT) * PART_EXT_SIZE; }
 
-enum class block { system, reverb, chorus, variation, eq, insertion, part, drum, insertion2 };
+enum class block { system, reverb, chorus, variation, eq, insertion, part, drum, insertion2, insertion3, insertion4 };
 
 const char *block_name(block b);
 
@@ -98,6 +101,7 @@ struct send_options
 	bool all_parts = true;     // true: parts 1..part_count; false: only `parts` (may be empty: no parts)
 	int part_count = PART_COUNT;   // up to PART_MAX
 	bool insertion2 = false;   // Insertion Effect 2 (MU100 and later)
+	bool insertion34 = false;  // Insertion Effects 3 and 4 (MU1000 / MU2000)
 	bool drums = true;
 	bool insertion = true;
 	bool eq = true;

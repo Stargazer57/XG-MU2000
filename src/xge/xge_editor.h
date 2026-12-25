@@ -78,6 +78,11 @@ public:
 	                          const std::string &initial)> on_file_dialog;
 	std::function<std::string(const std::string &title)> on_folder_dialog;
 
+	// Asking the synth (a dump request) and reading its MIDI OUT, a byte at a time.
+	// Used to learn an effect type's own parameter values after choosing it
+	std::function<bool(const uint8_t *, size_t)> on_ask;
+	std::function<bool(uint8_t &)> on_take;
+
 	std::vector<uint8_t> save_state() const;
 	bool load_state(const std::vector<uint8_t> &blob);
 	bool take_changed();

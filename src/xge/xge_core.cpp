@@ -47,6 +47,8 @@ int base_of(block b)
 	case block::eq:        return MULTI_EQ_OFS;
 	case block::insertion: return INSERTION_OFS;
 	case block::insertion2: return INSERTION2_OFS;
+	case block::insertion3: return INSERTION3_OFS;
+	case block::insertion4: return INSERTION4_OFS;
 	case block::part:      return PART_OFS;
 	case block::drum:      return DRUM_OFS;
 	}
@@ -73,7 +75,7 @@ constexpr int PART_EQ_ADDRS[4] = { 0x72, 0x73, 0x76, 0x77 };
 bool is_effect(block b)
 {
 	return b == block::reverb || b == block::chorus || b == block::variation || b == block::insertion ||
-	       b == block::insertion2;
+	       b == block::insertion2 || b == block::insertion3 || b == block::insertion4;
 }
 
 std::vector<int> range(int lo, int hi_excl, int step = 1)
@@ -102,6 +104,8 @@ const char *block_name(block b)
 	case block::eq:        return "eq";
 	case block::insertion: return "insertion";
 	case block::insertion2: return "insertion2";
+	case block::insertion3: return "insertion3";
+	case block::insertion4: return "insertion4";
 	case block::part:      return "part";
 	case block::drum:      return "drum";
 	}
@@ -117,7 +121,9 @@ const std::vector<int> &addrs_of(block b)
 	case block::variation: return VARIATION_ADDRS();
 	case block::eq:        return EQ_ADDRS();
 	case block::insertion:
-	case block::insertion2: return INSERTION_ADDRS();
+	case block::insertion2:
+	case block::insertion3:
+	case block::insertion4: return INSERTION_ADDRS();
 	case block::part:      return PART_ADDRS();
 	case block::drum:      return DRUM_ADDRS();
 	}
@@ -138,7 +144,9 @@ const effect_fields &fields_of(block effect)
 	case block::chorus:    return cho;
 	case block::variation: return var;
 	case block::insertion:
-	case block::insertion2: return ins;
+	case block::insertion2:
+	case block::insertion3:
+	case block::insertion4: return ins;
 	default:               return rev;
 	}
 }
@@ -267,6 +275,8 @@ void image::xg_address(block b, int addr, int index, int &hi, int &mid, int &lo)
 	case block::eq:        hi = 0x02; mid = 0x40; break;
 	case block::insertion: hi = 0x03; mid = 0x00; break;
 	case block::insertion2: hi = 0x03; mid = 0x01; break;
+	case block::insertion3: hi = 0x03; mid = 0x02; break;
+	case block::insertion4: hi = 0x03; mid = 0x03; break;
 	case block::part:      hi = 0x08; mid = index; break;
 	case block::drum:      hi = 0x30 + index / DRUM_NOTES; mid = DRUM_FIRST_NOTE + index % DRUM_NOTES; break;
 	}
@@ -392,6 +402,10 @@ messages image::all_messages(const send_options &o) const
 		effect_msgs(block::insertion);
 	if (o.insertion2)
 		effect_msgs(block::insertion2);
+	if (o.insertion34) {
+		effect_msgs(block::insertion3);
+		effect_msgs(block::insertion4);
+	}
 	std::set<int> used;
 	for (int p : part_list(o)) {
 		messages pm = part_messages(p, dev, o.part_eq);
@@ -438,6 +452,10 @@ messages image::bulk_messages(const send_options &o) const
 		msgs.push_back(bulk_message(0x03, 0x00, 0x00, block_bytes(block::insertion, INSERTION_ADDRS(), 0x26, 0), dev));
 	if (o.insertion2)
 		msgs.push_back(bulk_message(0x03, 0x01, 0x00, block_bytes(block::insertion2, INSERTION_ADDRS(), 0x26, 0), dev));
+	if (o.insertion34) {
+		msgs.push_back(bulk_message(0x03, 0x02, 0x00, block_bytes(block::insertion3, INSERTION_ADDRS(), 0x26, 0), dev));
+		msgs.push_back(bulk_message(0x03, 0x03, 0x00, block_bytes(block::insertion4, INSERTION_ADDRS(), 0x26, 0), dev));
+	}
 	std::set<int> used;
 	for (int p : part_list(o)) {
 		const int size = o.part_eq ? 0x78 : 0x6F;
@@ -505,11 +523,24 @@ void default_extra_parts(bytes &d)
 
 } // namespace
 
+namespace {
+
+void default_insertion34(bytes &d)
+{
+	// Distortion, like Insertion 1's default (manual: 49 = DISTORTION)
+	static const bytes base = default_file_image();
+	std::copy(base.begin() + INSERTION_OFS, base.begin() + INSERTION_OFS + 24, d.begin() + INSERTION3_OFS);
+	std::copy(base.begin() + INSERTION_OFS, base.begin() + INSERTION_OFS + 24, d.begin() + INSERTION4_OFS);
+}
+
+} // namespace
+
 bytes default_image()
 {
 	bytes d = default_file_image();
 	d.resize(FULL_SIZE, 0);
 	default_extra_parts(d);
+	default_insertion34(d);
 	return d;
 }
 
@@ -521,6 +552,8 @@ bytes widen(bytes file)
 	file.resize(FULL_SIZE, 0);
 	if (n <= size_t(EXTRA_PART_OFS))
 		default_extra_parts(file);
+	if (n <= size_t(INSERTION3_OFS))
+		default_insertion34(file);
 	return file;
 }
 
@@ -613,6 +646,10 @@ int xg_address_offset(int h, int m, int l)
 		return probe.offset(block::insertion, l);
 	if (h == 0x03 && m == 0x01)
 		return probe.offset(block::insertion2, l);
+	if (h == 0x03 && m == 0x02)
+		return probe.offset(block::insertion3, l);
+	if (h == 0x03 && m == 0x03)
+		return probe.offset(block::insertion4, l);
 	if (h == 0x08 && m < PART_MAX)
 		return probe.offset(block::part, l, m);
 	if (h >= 0x30 && h < 0x30 + DRUM_SETUPS && m >= DRUM_FIRST_NOTE && m < DRUM_FIRST_NOTE + DRUM_NOTES && l < 16)

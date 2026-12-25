@@ -503,6 +503,11 @@ void plug_view::repaint(ImDrawList *dl, const ui::im::fonts &fonts, int w, int h
 			if (!st.empty())
 				im.xe.load_state(st);
 		}
+		if (!im.xe.on_ask) {
+			ui::bridge &b = m_engine.panel();
+			im.xe.on_ask = [&b](const uint8_t *p, size_t n) { return b.ask(std::vector<uint8_t>(p, p + n)); };
+			im.xe.on_take = [&b](uint8_t &v) { return b.take_out(v); };
+		}
 		const status st = m_engine.state();
 		const bool ready = st == status::ready;
 		im.xe.set_synth(ready ? xge::editor::synth::ready
