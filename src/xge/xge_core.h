@@ -54,7 +54,26 @@ constexpr int PART_EXT_FIRST  = 0x6E;
 constexpr int DRUM_EXT_OFS    = 0x260D;
 constexpr int DRUM_EXT_SIZE   = 19;
 
-enum class block { system, reverb, chorus, variation, eq, insertion, part, drum };
+// Insertion Effect 2 (XG 03 01 xx). XGedit95 keeps both insertion blocks in a
+// tail of the file (the one .XGF files copy): per block, params 1-10 as 14-bit
+// pairs (20 bytes, not used here) then the block itself (24 bytes, the same
+// layout as Insertion 1 at 0x6C, which is mirrored at INSERTION1_COPY_OFS)
+constexpr int INSERTION1_COPY_OFS = 0x25C4;
+constexpr int INSERTION2_OFS      = 0x25F0;
+
+// Parts 33-64 (MU128 / MU1000 / MU2000: four MIDI ports). An .XGE file holds 32
+// parts, so these live in an extension after the file's bytes: 32 part records
+// (same layout as parts 1-32), then their 32 extensions. save_file() of an
+// image writes only the .XGE part; the editor keeps the rest with the song
+constexpr int PART_MAX        = 64;
+constexpr int EXTRA_PART_OFS  = EXPECTED_SIZE;
+constexpr int EXTRA_EXT_OFS   = EXTRA_PART_OFS + (PART_MAX - PART_COUNT) * PART_SIZE;
+constexpr int FULL_SIZE       = EXTRA_EXT_OFS + (PART_MAX - PART_COUNT) * PART_EXT_SIZE;
+
+inline int part_record_ofs(int p) { return p < PART_COUNT ? PART_OFS + p * PART_SIZE : EXTRA_PART_OFS + (p - PART_COUNT) * PART_SIZE; }
+inline int part_ext_ofs(int p) { return p < PART_COUNT ? PART_EXT_OFS + p * PART_EXT_SIZE : EXTRA_EXT_OFS + (p - PART_COUNT) * PART_EXT_SIZE; }
+
+enum class block { system, reverb, chorus, variation, eq, insertion, part, drum, insertion2 };
 
 const char *block_name(block b);
 
@@ -75,8 +94,10 @@ struct send_options
 {
 	int device = 0;
 	bool xg_on = true;
-	std::vector<int> parts;    // empty = all 32
-	bool all_parts = true;     // false: only `parts` (may be empty: no parts)
+	std::vector<int> parts;    // used when all_parts is false
+	bool all_parts = true;     // true: parts 1..part_count; false: only `parts` (may be empty: no parts)
+	int part_count = PART_COUNT;   // up to PART_MAX
+	bool insertion2 = false;   // Insertion Effect 2 (MU100 and later)
 	bool drums = true;
 	bool insertion = true;
 	bool eq = true;
@@ -84,8 +105,8 @@ struct send_options
 	bool part_eq = false;
 };
 
-bytes default_image();
-
+bytes default_image();                   // FULL_SIZE: the .XGE bytes and parts 33-64
+bytes widen(bytes file);                  // an .XGE file's bytes (EXPECTED_SIZE) made a full image
 class image
 {
 public:
@@ -95,7 +116,7 @@ public:
 	bytes data;
 
 	// File offset of an XG address, or -1 when the layout has no room for it.
-	// index: part 0-31; drum: setup * 79 + (note - 13)
+	// index: part 0-63; drum: setup * 79 + (note - 13)
 	int offset(block b, int addr, int index = 0) const;
 	int get(block b, int addr, int index = 0) const;
 	bool set(block b, int addr, int value, int index = 0);   // clamps 0..127; true if it changed
@@ -131,7 +152,8 @@ messages split_sysex(const bytes &raw);
 
 // ---- XGedit95 files
 bool load_file(const std::string &path, bytes &out);           // UTF-8 path
-bool save_file(const std::string &path, const bytes &data);    // atomic (temp + rename)
+bool save_file(const std::string &path, const bytes &data);    // atomic (temp + rename); a full image
+                                                               // is written as its .XGE bytes only
 
 constexpr int XGP_SIZE = 123, XGD_SIZE = 2888, XGF_SIZE = 215;
 bytes make_xgp(const image &x, int p);

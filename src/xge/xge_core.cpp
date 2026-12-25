@@ -45,6 +45,7 @@ int base_of(block b)
 	case block::variation: return 0x0030;
 	case block::eq:        return MULTI_EQ_OFS;
 	case block::insertion: return INSERTION_OFS;
+	case block::insertion2: return INSERTION2_OFS;
 	case block::part:      return PART_OFS;
 	case block::drum:      return DRUM_OFS;
 	}
@@ -70,7 +71,8 @@ constexpr int PART_EQ_ADDRS[4] = { 0x72, 0x73, 0x76, 0x77 };
 
 bool is_effect(block b)
 {
-	return b == block::reverb || b == block::chorus || b == block::variation || b == block::insertion;
+	return b == block::reverb || b == block::chorus || b == block::variation || b == block::insertion ||
+	       b == block::insertion2;
 }
 
 std::vector<int> range(int lo, int hi_excl, int step = 1)
@@ -98,6 +100,7 @@ const char *block_name(block b)
 	case block::variation: return "variation";
 	case block::eq:        return "eq";
 	case block::insertion: return "insertion";
+	case block::insertion2: return "insertion2";
 	case block::part:      return "part";
 	case block::drum:      return "drum";
 	}
@@ -112,7 +115,8 @@ const std::vector<int> &addrs_of(block b)
 	case block::chorus:    return CHORUS_ADDRS();
 	case block::variation: return VARIATION_ADDRS();
 	case block::eq:        return EQ_ADDRS();
-	case block::insertion: return INSERTION_ADDRS();
+	case block::insertion:
+	case block::insertion2: return INSERTION_ADDRS();
 	case block::part:      return PART_ADDRS();
 	case block::drum:      return DRUM_ADDRS();
 	}
@@ -132,7 +136,8 @@ const effect_fields &fields_of(block effect)
 	switch (effect) {
 	case block::chorus:    return cho;
 	case block::variation: return var;
-	case block::insertion: return ins;
+	case block::insertion:
+	case block::insertion2: return ins;
 	default:               return rev;
 	}
 }
@@ -144,15 +149,15 @@ int image::offset(block b, int addr, int index) const
 	if (addr < 0 || addr > 0x7F)
 		return -1;
 	if (b == block::part) {
-		if (index < 0 || index >= PART_COUNT)
+		if (index < 0 || index >= PART_MAX || (index >= PART_COUNT && int(data.size()) < FULL_SIZE))
 			return -1;
 		if (addr > 0x6E) {
 			if (!(PART_EXT_FIRST < addr && addr < PART_EXT_FIRST + PART_EXT_SIZE))
 				return -1;
-			return PART_EXT_OFS + index * PART_EXT_SIZE + (addr - PART_EXT_FIRST);
+			return part_ext_ofs(index) + (addr - PART_EXT_FIRST);
 		}
 		const int i = index_of(b)[size_t(addr)];
-		return i < 0 ? -1 : PART_OFS + index * PART_SIZE + i;
+		return i < 0 ? -1 : part_record_ofs(index) + i;
 	}
 	if (b == block::drum) {
 		if (addr >= DRUM_NOTE_SIZE || index < 0 || index >= DRUM_SETUPS * DRUM_NOTES)
@@ -175,6 +180,12 @@ bool image::set(block b, int addr, int value, int index)
 	if (o < 0 || o >= int(data.size()))
 		return false;
 	value = std::clamp(value, 0, 127);
+	if (b == block::insertion) {
+		// XGedit95's copy of Insertion 1 in the file's effect tail follows it
+		const int c = INSERTION1_COPY_OFS + (o - INSERTION_OFS);
+		if (c < int(data.size()))
+			data[size_t(c)] = uint8_t(value);
+	}
 	if (data[size_t(o)] == value)
 		return false;
 	data[size_t(o)] = uint8_t(value);
@@ -254,6 +265,7 @@ void image::xg_address(block b, int addr, int index, int &hi, int &mid, int &lo)
 	case block::variation: hi = 0x02; mid = 0x01; break;
 	case block::eq:        hi = 0x02; mid = 0x40; break;
 	case block::insertion: hi = 0x03; mid = 0x00; break;
+	case block::insertion2: hi = 0x03; mid = 0x01; break;
 	case block::part:      hi = 0x08; mid = index; break;
 	case block::drum:      hi = 0x30 + index / DRUM_NOTES; mid = DRUM_FIRST_NOTE + index % DRUM_NOTES; break;
 	}
@@ -339,7 +351,7 @@ std::vector<int> part_list(const send_options &o)
 {
 	if (o.all_parts) {
 		std::vector<int> v;
-		for (int p = 0; p < PART_COUNT; p++)
+		for (int p = 0; p < std::clamp(o.part_count, 0, PART_MAX); p++)
 			v.push_back(p);
 		return v;
 	}
@@ -377,6 +389,8 @@ messages image::all_messages(const send_options &o) const
 				msgs.push_back(param_message(block::eq, a, 0, dev));
 	if (o.insertion)
 		effect_msgs(block::insertion);
+	if (o.insertion2)
+		effect_msgs(block::insertion2);
 	std::set<int> used;
 	for (int p : part_list(o)) {
 		messages pm = part_messages(p, dev, o.part_eq);
@@ -421,6 +435,8 @@ messages image::bulk_messages(const send_options &o) const
 		msgs.push_back(bulk_message(0x02, 0x40, 0x00, block_bytes(block::eq, EQ_ADDRS(), 0x15, 0), dev));
 	if (o.insertion)
 		msgs.push_back(bulk_message(0x03, 0x00, 0x00, block_bytes(block::insertion, INSERTION_ADDRS(), 0x26, 0), dev));
+	if (o.insertion2)
+		msgs.push_back(bulk_message(0x03, 0x01, 0x00, block_bytes(block::insertion2, INSERTION_ADDRS(), 0x26, 0), dev));
 	std::set<int> used;
 	for (int p : part_list(o)) {
 		const int size = o.part_eq ? 0x78 : 0x6F;
@@ -464,7 +480,52 @@ messages image::part_bulk_messages(int p, const send_options &o) const
 
 // ------------------------------------------------------------------ default setup
 
+namespace {
+
+bytes default_file_image();
+
+// Parts 33-64 as the MU2000 starts: each on its own channel (C1..D16), parts 42
+// and 58 drums (manual, MIDI data format table 1-8); the rest as parts 1-32
+void default_extra_parts(bytes &d)
+{
+	static const bytes base = default_file_image();
+	for (int p = PART_COUNT; p < PART_MAX; p++) {
+		const int src = p % 16 == 9 ? 9 : 0;   // a drum part or a normal one, as a pattern
+		std::copy(base.begin() + part_record_ofs(src), base.begin() + part_record_ofs(src) + PART_SIZE,
+		          d.begin() + part_record_ofs(p));
+		std::copy(base.begin() + part_ext_ofs(src), base.begin() + part_ext_ofs(src) + PART_EXT_SIZE,
+		          d.begin() + part_ext_ofs(p));
+		const auto &idx = index_of(block::part);
+		d[size_t(part_record_ofs(p) + idx[0x04])] = uint8_t(p);                     // Rcv channel = part
+		d[size_t(part_record_ofs(p) + idx[0x07])] = uint8_t(p % 16 == 9 ? 1 : 0);   // DRUM
+		d[size_t(part_record_ofs(p) + idx[0x01])] = uint8_t(p % 16 == 9 ? 0x7F : 0);
+	}
+}
+
+} // namespace
+
 bytes default_image()
+{
+	bytes d = default_file_image();
+	d.resize(FULL_SIZE, 0);
+	default_extra_parts(d);
+	return d;
+}
+
+bytes widen(bytes file)
+{
+	if (int(file.size()) >= FULL_SIZE)
+		return file;
+	const size_t n = file.size();
+	file.resize(FULL_SIZE, 0);
+	if (n <= size_t(EXTRA_PART_OFS))
+		default_extra_parts(file);
+	return file;
+}
+
+namespace {
+
+bytes default_file_image()
 {
 	bytes d(EXPECTED_SIZE, 0);
 	const uint8_t sys[7] = { 0x00, 0x04, 0x00, 0x00, 0x7F, 0x00, 0x40 };
@@ -520,8 +581,13 @@ bytes default_image()
 	const uint8_t note[16] = { 0x40, 0x40, 0x7F, 0x00, 0x40, 0x7F, 0x7F, 0x7F, 0x00, 0x00, 0x01, 0x40, 0x40, 0x40, 0x40, 0x40 };
 	for (int i = 0; i < DRUM_SETUPS * DRUM_NOTES; i++)
 		std::copy(note, note + 16, d.begin() + DRUM_OFS + i * 16);
+	// Insertion 1 again in XGedit95's effect tail, and Insertion 2 (Distortion, like 1)
+	std::copy(ins, ins + 24, d.begin() + INSERTION1_COPY_OFS);
+	std::copy(ins, ins + 24, d.begin() + INSERTION2_OFS);
 	return d;
 }
+
+} // namespace
 
 // ------------------------------------------------------------------ applying SysEx
 
@@ -544,7 +610,9 @@ int xg_address_offset(int h, int m, int l)
 		return probe.offset(block::eq, l);
 	if (h == 0x03 && m == 0x00)
 		return probe.offset(block::insertion, l);
-	if (h == 0x08 && m < PART_COUNT)
+	if (h == 0x03 && m == 0x01)
+		return probe.offset(block::insertion2, l);
+	if (h == 0x08 && m < PART_MAX)
 		return probe.offset(block::part, l, m);
 	if (h >= 0x30 && h < 0x30 + DRUM_SETUPS && m >= DRUM_FIRST_NOTE && m < DRUM_FIRST_NOTE + DRUM_NOTES && l < 16)
 		return DRUM_OFS + ((h - 0x30) * DRUM_NOTES + m - DRUM_FIRST_NOTE) * DRUM_NOTE_SIZE + l;
@@ -646,7 +714,8 @@ bool save_file(const std::string &path, const bytes &data)
 #endif
 	if (!f)
 		return false;
-	const bool ok = fwrite(data.data(), 1, data.size(), f) == data.size();
+	const size_t n = data.size() == size_t(FULL_SIZE) ? size_t(EXPECTED_SIZE) : data.size();
+	const bool ok = fwrite(data.data(), 1, n, f) == n;
 	fclose(f);
 	if (!ok)
 		return false;
@@ -665,23 +734,23 @@ constexpr int FX_TAIL_LO = 0x25B0, FX_TAIL_HI = 0x260A;
 
 void part_bytes(const image &x, int p, bytes &main, bytes &ext)
 {
-	main.assign(x.data.begin() + PART_OFS + p * PART_SIZE, x.data.begin() + PART_OFS + (p + 1) * PART_SIZE);
+	main.assign(x.data.begin() + part_record_ofs(p), x.data.begin() + part_record_ofs(p) + PART_SIZE);
 	ext.assign(19, 0x40);
 	for (int k = 0; k < 19; k++) {
 		const int addr = XGP_EXT_FIRST + k;
 		if (addr < PART_EXT_FIRST + PART_EXT_SIZE)
-			ext[size_t(k)] = x.data[size_t(PART_EXT_OFS + p * PART_EXT_SIZE + addr - PART_EXT_FIRST)];
+			ext[size_t(k)] = x.data[size_t(part_ext_ofs(p) + addr - PART_EXT_FIRST)];
 	}
 }
 
 void set_part_bytes(image &x, int p, const uint8_t *main, const uint8_t *ext)
 {
-	std::copy(main, main + PART_SIZE, x.data.begin() + PART_OFS + p * PART_SIZE);
+	std::copy(main, main + PART_SIZE, x.data.begin() + part_record_ofs(p));
 	if (ext)
 		for (int k = 0; k < 19; k++) {
 			const int addr = XGP_EXT_FIRST + k;
 			if (addr < PART_EXT_FIRST + PART_EXT_SIZE)
-				x.data[size_t(PART_EXT_OFS + p * PART_EXT_SIZE + addr - PART_EXT_FIRST)] = ext[k];
+				x.data[size_t(part_ext_ofs(p) + addr - PART_EXT_FIRST)] = ext[k];
 		}
 }
 

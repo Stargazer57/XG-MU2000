@@ -150,21 +150,22 @@ struct model_info
 	bool ins, eq;
 	int drums;
 	bool exact, peq;
+	bool ins2;                  // Insertion Effect 2
 };
 
 const model_info MODELS[] = {
-	{ "GENERIC_XG_16", "Generic XG (16 parts)", 16, "MU50", "MU50", false, false, 2, false, false },
-	{ "MU10", "MU10", 16, "MU50", "MU50", false, false, 2, false, false },
-	{ "MU15", "MU15", 16, "MU50", "MU50", false, false, 2, false, false },
-	{ "MU50", "MU50", 16, "MU50", "MU50", false, false, 2, true, false },
-	{ "MU80", "MU80 / MU80R", 32, "MU80", "SW1000XG", false, false, 2, true, false },
-	{ "MU90", "MU90 / MU90R", 32, "MU90", "SW1000XG", true, true, 2, true, false },
-	{ "MU100", "MU100 / MU100R", 32, "MU100", "SW1000XG", true, true, 4, true, true },
-	{ "MU128", "MU128", 64, "MU128", "SW1000XG", true, true, 4, true, true },
-	{ "MU500", "MU500", 64, "MU2000", "MU2000", true, true, 4, false, true },
-	{ "MU1000", "MU1000", 64, "MU2000", "MU2000", true, true, 4, true, true },
-	{ "MU2000", "MU2000", 64, "MU2000", "MU2000", true, true, 4, true, true },
-	{ "SW1000XG", "SW1000XG", 32, "SW1000XG", "SW1000XG", true, true, 4, true, true },
+	{ "GENERIC_XG_16", "Generic XG (16 parts)", 16, "MU50", "MU50", false, false, 2, false, false, false },
+	{ "MU10", "MU10", 16, "MU50", "MU50", false, false, 2, false, false, false },
+	{ "MU15", "MU15", 16, "MU50", "MU50", false, false, 2, false, false, false },
+	{ "MU50", "MU50", 16, "MU50", "MU50", false, false, 2, true, false, false },
+	{ "MU80", "MU80 / MU80R", 32, "MU80", "SW1000XG", false, false, 2, true, false, false },
+	{ "MU90", "MU90 / MU90R", 32, "MU90", "SW1000XG", true, true, 2, true, false, false },
+	{ "MU100", "MU100 / MU100R", 32, "MU100", "SW1000XG", true, true, 4, true, true, true },
+	{ "MU128", "MU128", 64, "MU128", "SW1000XG", true, true, 4, true, true, true },
+	{ "MU500", "MU500", 64, "MU2000", "MU2000", true, true, 4, false, true, true },
+	{ "MU1000", "MU1000", 64, "MU2000", "MU2000", true, true, 4, true, true, true },
+	{ "MU2000", "MU2000", 64, "MU2000", "MU2000", true, true, 4, true, true, true },
+	{ "SW1000XG", "SW1000XG", 32, "SW1000XG", "SW1000XG", true, true, 4, true, true, true },
 };
 constexpr int MODEL_COUNT = int(sizeof(MODELS) / sizeof(MODELS[0]));
 constexpr int DEFAULT_MODEL = 10;   // MU2000: this is the S-MU2000's own editor
@@ -190,7 +191,7 @@ const rcv_switch RCV_SWITCHES[] = {
 const int EQ_BANDS[6][4] = { {}, { 0x01, 0x02, 0x03, 0x04 }, { 0x05, 0x06, 0x07, -1 }, { 0x09, 0x0A, 0x0B, -1 },
                              { 0x0D, 0x0E, 0x0F, -1 }, { 0x11, 0x12, 0x13, 0x14 } };
 
-const block EFFECTS[] = { block::reverb, block::chorus, block::variation, block::insertion };
+const block EFFECTS[] = { block::reverb, block::chorus, block::variation, block::insertion, block::insertion2 };
 
 const char *effect_name(block b)
 {
@@ -199,6 +200,7 @@ const char *effect_name(block b)
 	case block::chorus: return "chorus";
 	case block::variation: return "variation";
 	case block::insertion: return "insertion";
+	case block::insertion2: return "insertion2";
 	default: return "";
 	}
 }
@@ -369,7 +371,17 @@ struct editor::impl
 	impl() : base(x.data) { th.set_accent(parse(opt.accent.c_str())); build(); }
 
 	const model_info &model() const { return MODELS[model_i]; }
-	int nparts() const { return std::min(32, model().parts); }
+	int nparts() const { return std::min(PART_MAX, model().parts); }
+	int max_channel() const { return nparts() > 32 ? 63 : 31; }   // A1..D16, or A1..B16
+	int pages() const { return (nparts() + 15) / 16; }
+	std::string effect_title(block e) const
+	{
+		if (e == block::insertion)
+			return model().ins2 ? "INSERTION 1" : "INSERTION";
+		if (e == block::insertion2)
+			return "INSERTION 2";
+		return upper(effect_name(e));
+	}
 	std::string voice_set() const { return model().data; }
 	std::string fx_set() const { return model().fx; }
 
@@ -384,11 +396,11 @@ struct editor::impl
 	bool tweaked(const bind &b) const { return b.offs && is_tweaked(b.offs()); }
 	bool part_tweaked(int p) const
 	{
-		const int o = x.offset(block::part, 0, p);
+		const int o = part_record_ofs(p);
 		for (int i = 0; i < PART_SIZE; i++)
 			if (x.data[size_t(o + i)] != base[size_t(o + i)])
 				return true;
-		const int e = PART_EXT_OFS + p * PART_EXT_SIZE;
+		const int e = part_ext_ofs(p);
 		for (int i = 0; i < PART_EXT_SIZE; i++)
 			if (x.data[size_t(e + i)] != base[size_t(e + i)])
 				return true;
@@ -400,9 +412,9 @@ struct editor::impl
 	std::string ch_text(int p) const
 	{
 		const int c = pget(0x04, p);
-		if (c > 31)
+		if (c > 63)
 			return "--";
-		return c < 16 ? fmt_int(c + 1) : fmt("B%d", c - 15);
+		return c < 16 ? fmt_int(c + 1) : fmt("%c%d", "ABCD"[c / 16], c % 16 + 1);
 	}
 
 	std::string lookup_voice(int msb, int lsb, int prg) const
@@ -430,7 +442,10 @@ struct editor::impl
 	std::string voice_name(int p) const { return lookup_voice(pget(1, p), pget(2, p), pget(3, p)); }
 
 	const effect_fields &eff() const { return fields_of(effect); }
-	std::string eff_cat() const { return effect == block::insertion ? "variation" : effect_name(effect); }
+	std::string eff_cat() const
+	{
+		return effect == block::insertion || effect == block::insertion2 ? "variation" : effect_name(effect);
+	}
 
 	struct type_entry { int msb, lsb; std::string name; int layout; };
 	type_entry effect_type_entry() const
@@ -577,11 +592,11 @@ struct editor::impl
 		o.xg_on = opt.xg_on;
 		o.drums = opt.drums;
 		o.insertion = opt.insertion && model().ins;
+		o.insertion2 = opt.insertion && model().ins2;
+		o.part_count = nparts();
 		o.eq = model().eq;
 		o.drum_setups = model().drums;
 		o.part_eq = model().peq;
-		for (int p = 0; p < nparts(); p++)
-			o.parts.push_back(p);
 		return o;
 	}
 	void send_all()
@@ -664,7 +679,7 @@ struct editor::impl
 	}
 	void set_part_page(int pg)
 	{
-		if (pg == 1 && nparts() <= 16)
+		if (pg < 0 || pg >= pages())
 			return;
 		part_page = pg;
 		if (sel / 16 != pg)
@@ -1214,7 +1229,7 @@ struct part_list : ctrl
 			return;
 		}
 		if (!col_.empty()) {
-			const int addr = col_ == "ch" ? 0x04 : 0x00, hi = col_ == "ch" ? 31 : 32;
+			const int addr = col_ == "ch" ? 0x04 : 0x00, hi = col_ == "ch" ? a.max_channel() : 32;
 			const int v = std::clamp(int(v0 + (y0p - py) / 6.0f), 0, hi);
 			if (a.x.set(block::part, addr, v, a.sel))
 				a.changed({ block::part, addr, a.sel });
@@ -1405,6 +1420,7 @@ struct graph : ctrl
 		tip = "Drag to edit";
 	}
 	int np(impl &a) const { return std::min(a.nparts(), a.opt.parts32 ? 32 : 16); }
+	int first(impl &a) const { return a.sel / np(a) * np(a); }   // parts 33-64 show as a second set
 	void area(float &x0, float &y0, float &x1, float &y1) const
 	{
 		x0 = x + 14; y0 = y + 7; x1 = x + w - 10; y1 = y + h - 12;
@@ -1437,9 +1453,13 @@ struct graph : ctrl
 		a.g.text(x0 - 3, y1, bip ? "L" : "0", col(t.LCD_DIM), 5.4f, A_E);
 		if (bip)
 			a.g.line({ x0, mid, x1, mid }, col(t.LCD_DIM), 0.8f);
-		for (int p = 0; p < n; p++) {
+		const int p0 = first(a);
+		for (int i = 0; i < n; i++) {
+			const int p = p0 + i;
+			if (p >= a.nparts())
+				break;
 			const int v = a.pget(addr, p);
-			const float bx0 = x0 + p * bw + bw * 0.18f, bx1 = x0 + (p + 1) * bw - bw * 0.18f;
+			const float bx0 = x0 + i * bw + bw * 0.18f, bx1 = x0 + (i + 1) * bw - bw * 0.18f;
 			const bool tw = a.is_tweaked({ a.x.offset(block::part, addr, p) });
 			const ImU32 c = col(tw ? t.ACCENT : (p == a.sel ? t.LCD : (a.is_port_b(p) ? t.LCD_FAINT : t.LCD_DIM)));
 			if (bip) {
@@ -1570,7 +1590,9 @@ struct graph : ctrl
 			const float rel = (bx - x0) / ((x1 - x0) / n);
 			if (rel < 0 || rel >= n)
 				return;
-			const int p = int(rel);
+			const int p = first(a) + int(rel);
+			if (p >= a.nparts())
+				return;
 			int v;
 			if (a.tab == "PAN") {
 				const float mid = (y0 + y1) / 2;
@@ -2071,7 +2093,7 @@ void editor::impl::build()
 
 	// ---------- effect
 	panel(2, 175, 262, 247, "Effect", 242);
-	add(new text_box(6, 178, 80, 11, [this] { return upper(effect_name(effect)); },
+	add(new text_box(6, 178, 80, 11, [this] { return effect_title(effect); },
 	                 [this](text_box *tb) { effect_select_menu(tb); }, "Choose which effect block to edit"));
 	small_label(90, 183.5f, "BLOCK");
 	{
@@ -2273,13 +2295,17 @@ void editor::impl::build()
 	add(new keyboard(4, 425, 616, 51));
 
 	// ---------- part list + voice
-	for (int pg = 0; pg < 2; pg++) {
-		add(new button(552 + pg * 92.5f, 3, 90.5f, 11,
-		               [this, pg] {
-			               return std::string(pg == 0 ? "P1 \xE2\x80\x93 16"
-			                                          : (nparts() > 16 ? "P17 \xE2\x80\x93 32" : "P17 \xE2\x80\x93 32  (n/a)"));
-		               },
-		               [this, pg] { set_part_page(pg); }, "Part list page", false, [this, pg] { return part_page == pg; }));
+	{
+		// two pages (P1-16, P17-32), or four on the 64-part models
+		const int n = std::max(2, pages());
+		const float gap = 2, bw = (183 - gap * (n - 1)) / n;
+		for (int pg = 0; pg < n; pg++) {
+			const std::string lab = n > 2 ? fmt("%d\xE2\x80\x93%d", pg * 16 + 1, pg * 16 + 16)
+			                              : fmt("P%d \xE2\x80\x93 %d", pg * 16 + 1, pg * 16 + 16) +
+			                                    (pg * 16 >= nparts() ? "  (n/a)" : "");
+			add(new button(552 + pg * (bw + gap), 3, bw, 11, [lab] { return lab; }, [this, pg] { set_part_page(pg); },
+			               fmt("Parts %d-%d", pg * 16 + 1, pg * 16 + 16), false, [this, pg] { return part_page == pg; }));
+		}
 	}
 	add(new part_list(552, 17, 183, 374));
 	add_static([this] {
@@ -2297,6 +2323,8 @@ void editor::impl::build()
 			const float vx = 590 + i * 29.0f;
 			add(new label(vx + 12, 397, vcols[i].lab, 5.8f));
 			bind b = part_bind(vcols[i].addr, vcols[i].lo, vcols[i].hi, 0, vcols[i].f, std::string("Part ") + vcols[i].lab);
+			if (vcols[i].addr == 0x04)
+				b.hi_fn = [this] { return max_channel(); };
 			add(new value_box(vx, 402, 24, 11, b));
 		}
 	}
@@ -2330,8 +2358,8 @@ void editor::impl::effect_select_menu(ctrl *c)
 {
 	std::vector<popup_item> items;
 	for (block e : EFFECTS)
-		if (e != block::insertion || model().ins)
-			items.push_back({ upper(effect_name(e)), [this, e] { effect = e; state_changed = true; }, e == effect });
+		if ((e != block::insertion || model().ins) && (e != block::insertion2 || model().ins2))
+			items.push_back({ effect_title(e), [this, e] { effect = e; state_changed = true; }, e == effect });
 	open_popup(std::move(items), c->x, c->y + c->h + 1, c->w);
 }
 
@@ -2400,6 +2428,8 @@ void editor::impl::set_model(int i)
 	model_i = std::clamp(i, 0, MODEL_COUNT - 1);
 	sel = std::min(sel, nparts() - 1);
 	part_page = sel / 16;
+	if (effect == block::insertion2 && !model().ins2)
+		effect = block::insertion;
 	if (effect == block::insertion && !model().ins)
 		effect = block::variation;
 	// the layout depends on the model (part modes, ...): build it again
@@ -2586,8 +2616,11 @@ bool editor::impl::load_state(const std::vector<uint8_t> &blob)
 		return true;
 	};
 	bytes d, b, o;
-	if (!take(d) || !take(b) || d.size() != size_t(EXPECTED_SIZE) || b.size() != size_t(EXPECTED_SIZE))
+	auto ok_size = [](const bytes &v) { return v.size() == size_t(EXPECTED_SIZE) || v.size() == size_t(FULL_SIZE); };
+	if (!take(d) || !take(b) || !ok_size(d) || !ok_size(b))
 		return false;
+	d = widen(std::move(d));                // states saved before parts 33-64 existed
+	b = widen(std::move(b));
 	take(o);
 	std::map<std::string, std::string> kv;
 	std::string line;
