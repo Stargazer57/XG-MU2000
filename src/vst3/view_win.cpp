@@ -51,6 +51,10 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg
 namespace smu2000 {
 namespace vst3 {
 
+#ifdef SMU2000_XGED
+static void xge_pick_roms(HWND owner, plug_view &view);   // below
+#endif
+
 const char *plug_window_type() { return Steinberg::kPlatformTypeHWND; }
 
 namespace {
