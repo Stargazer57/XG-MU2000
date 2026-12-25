@@ -21,6 +21,11 @@
 #include "ui/toolbar.h"
 #include "ui/xg_ui.h"
 
+#ifdef SMU2000_XGED
+#include "xge/xge_editor.h"
+#include "imgui.h"
+#endif
+
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -145,6 +150,12 @@ struct plug_view::impl
 	// **窓を開くボタンの帯**。F3・F2 をホストが先に食う
 	// DAW でも、ここからなら確実に開ける（ui/toolbar.h）
 	ui::toolbar bar;
+#ifdef SMU2000_XGED
+	// S-MU2000 XGE: XG Editerer, native, in place of the panel
+	xge::editor xe;
+	bool xe_restored = false;
+	void *xe_font_ctx = nullptr;
+#endif
 
 	explicit impl(engine &e) : eng(e)
 	{
@@ -454,8 +465,20 @@ tresult PLUGIN_API plug_view::checkSizeConstraint(ViewRect *rect)
 
 void plug_view::fonts_ready()
 {
+#ifdef SMU2000_XGED
+	// once per ImGui context (each attach makes a new one), between frames
+	if (ImGui::GetCurrentContext() && m_impl->xe_font_ctx != ImGui::GetCurrentContext()) {
+		m_impl->xe_font_ctx = ImGui::GetCurrentContext();
+		m_impl->xe.load_fonts(ImGui::GetIO().Fonts);
+	}
+#else
 	m_impl->panel.fonts_ready();
+#endif
 }
+
+#ifdef SMU2000_XGED
+xge::editor &plug_view::xge() { return m_impl->xe; }
+#endif
 
 void plug_view::repaint(ImDrawList *dl, const ui::im::fonts &fonts, int w, int h)
 {
@@ -469,6 +492,42 @@ void plug_view::repaint(ImDrawList *dl, const ui::im::fonts &fonts, int w, int h
 	// (ui/bridge.h request_restart). gui.exe answers it in its app; here the view does
 	if (m_engine.panel().take_restart_request())
 		m_engine.restart();
+
+#ifdef SMU2000_XGED
+	{
+		impl &im = *m_impl;
+		// the editor's setup from the song, once
+		if (!im.xe_restored) {
+			im.xe_restored = true;
+			const std::vector<uint8_t> st = m_engine.xged().get();
+			if (!st.empty())
+				im.xe.load_state(st);
+		}
+		const bool ready = m_engine.state() == status::ready;
+		ui::bridge &br = m_engine.panel();
+		im.xe.frame(dl, w, h, ready ? xge::editor::sender([&br](const uint8_t *p, size_t n) { return br.send(p, n); })
+		                            : xge::editor::sender());
+		if (im.xe.take_changed())
+			m_engine.xged().set_vec(im.xe.save_state());
+		if (!ready) {
+			// the emulator is not running (yet): say why, over the editor
+			const std::string msg = m_engine.state() == status::loading
+			    ? std::string("Starting the MU2000...")
+			    : "The MU2000 cannot start: " + m_engine.message() +
+			          "\nPut the ROM files in Documents\\S-MU2000\\roms (or set S_MU2000_ROMS).";
+			const ImVec2 ts = ImGui::CalcTextSize(msg.c_str());
+			const float bw = ts.x + 40, bh = ts.y + 28;
+			const ImVec2 p0((w - bw) / 2, (h - bh) / 2);
+			dl->AddRectFilled(ImVec2(0, 0), ImVec2(float(w), float(h)), IM_COL32(0, 0, 0, 120));
+			dl->AddRectFilled(p0, ImVec2(p0.x + bw, p0.y + bh), IM_COL32(26, 29, 34, 245), 6);
+			dl->AddRect(p0, ImVec2(p0.x + bw, p0.y + bh), IM_COL32(185, 241, 92, 200), 6);
+			dl->AddText(ImVec2(p0.x + 20, p0.y + 14), IM_COL32(213, 217, 223, 255), msg.c_str());
+		}
+		m_engine.notify_idle(false);
+		card_tick();
+		return;
+	}
+#endif
 
 	m_impl->panel.tick(m_engine.panel());
 	// **一覧をパネルと一緒に開く**（issue #293）。前にこのインスタンスの窓を閉じたとき一覧が

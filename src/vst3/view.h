@@ -31,6 +31,7 @@
 #include <string>
 
 namespace ui { struct plug_menu_state; }
+namespace xge { class editor; }
 
 namespace smu2000 {
 namespace vst3 {
@@ -110,7 +111,11 @@ public:
 	void focus_lost();
 	void mouse_right(int x, int y);         // the card slot answers a right click
 	void log_line(const char *text);        // one line to the engine's log
-	engine &eng() { return m_engine; }      // S-MU2000 XGE: the editor link reaches the engine through this
+	engine &eng() { return m_engine; }
+#ifdef SMU2000_XGED
+	// S-MU2000 XGE: the native XG Editerer the window feeds its input to (src/xge/xge_editor.h)
+	xge::editor &xge();
+#endif
 
 	// ---- SmartMedia (the card slot on the front panel)
 	//

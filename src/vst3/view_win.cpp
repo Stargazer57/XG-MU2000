@@ -31,6 +31,10 @@
 #include "ui/pc_window.h"
 #include "ui/text.h"
 
+#ifdef SMU2000_XGED
+#include "xge/xge_editor.h"
+#endif
+
 #include <windows.h>
 #include <windowsx.h>
 #include <commdlg.h>
@@ -343,6 +347,63 @@ LRESULT win_window::handle(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 		ImGui::SetCurrentContext(m_im.imgui);
 		ImGui_ImplWin32_WndProcHandler(h, msg, wp, lp);
 	}
+#ifdef SMU2000_XGED
+	// S-MU2000 XGE: XG Editerer takes the mouse and the keys (src/xge/xge_editor.h)
+	{
+		xge::editor &xe = m_owner.xge();
+		const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+		switch (msg) {
+		case WM_LBUTTONDOWN:
+		case WM_LBUTTONDBLCLK:
+			SetFocus(h);
+			SetCapture(h);
+			xe.mouse_down(GET_X_LPARAM(lp), GET_Y_LPARAM(lp), shift);
+			return 0;
+		case WM_MOUSEMOVE:
+			xe.mouse_move(GET_X_LPARAM(lp), GET_Y_LPARAM(lp), shift);
+			return 0;
+		case WM_LBUTTONUP:
+			xe.mouse_up(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+			ReleaseCapture();
+			return 0;
+		case WM_RBUTTONDOWN:
+			SetFocus(h);
+			xe.mouse_right(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+			return 0;
+		case WM_RBUTTONUP:
+			return 0;
+		case WM_MOUSEWHEEL: {
+			POINT pt{ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+			ScreenToClient(h, &pt);
+			const int delta = GET_WHEEL_DELTA_WPARAM(wp) / WHEEL_DELTA;
+			if (delta)
+				xe.wheel(pt.x, pt.y, delta, shift);
+			return 0;
+		}
+		case WM_GETDLGCODE:
+			return DLGC_WANTALLKEYS | DLGC_WANTCHARS;
+		case WM_KEYDOWN:
+		case WM_SYSKEYDOWN:
+			if (msg == WM_SYSKEYDOWN && wp != VK_F10)
+				break;
+			if (!(lp & (1 << 30)) || wp == VK_BACK || wp == VK_ADD || wp == VK_SUBTRACT)
+				xe.key(int(wp), true, (GetKeyState(VK_CONTROL) & 0x8000) != 0);
+			return 0;
+		case WM_KEYUP:
+			xe.key(int(wp), false);
+			return 0;
+		case WM_CHAR:
+			xe.chr(unsigned(wp));
+			return 0;
+		case WM_KILLFOCUS:
+			xe.focus_lost();
+			m_owner.focus_lost();
+			return 0;
+		default:
+			break;
+		}
+	}
+#endif
 	switch (msg) {
 	case WM_TIMER: {
 		RECT cr;
@@ -434,17 +495,9 @@ LRESULT win_window::handle(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 }
 
 
-#ifdef SMU2000_XGED
-plug_window *xged_window_create(plug_view &owner);   // xged_win.cpp: XG Editerer instead of the panel
-#endif
-
 plug_window *plug_window_create(plug_view &owner)
 {
-#ifdef SMU2000_XGED
-	return xged_window_create(owner);
-#else
 	return new win_window(owner);
-#endif
 }
 
 } // namespace vst3

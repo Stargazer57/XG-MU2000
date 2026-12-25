@@ -197,6 +197,7 @@ BUILD := $(BUILD)-xge
 endif
 CXXFLAGS += -DSMU2000_XGED=1
 VST3_NAME := S-MU2000-XGE
+XGED_SRCS := src/xge/xge_core.cpp src/xge/xge_tables.cpp src/xge/xge_draw.cpp src/xge/xge_editor.cpp
 else
 VST3_NAME := S-MU2000
 endif
@@ -559,7 +560,7 @@ VST3_INC  := -I third_party/vst3
 VST3_SDK_SRCS := 	third_party/vst3/pluginterfaces/base/funknown.cpp 	third_party/vst3/pluginterfaces/base/coreiids.cpp 	third_party/vst3/pluginterfaces/base/conststringtable.cpp 	third_party/vst3/pluginterfaces/base/ustring.cpp
 
 VST3_SRCS := src/vst3/plugin.cpp src/vst3/engine.cpp src/vst3/iids.cpp src/vst3/automation.cpp \
-             src/vst3/view.cpp src/vst3/view_win.cpp src/vst3/xged_win.cpp \
+             src/vst3/view.cpp src/vst3/view_win.cpp $(XGED_SRCS) \
              src/ui/panel.cpp src/ui/layout.cpp src/ui/svg.cpp src/ui/png.cpp src/ui/editor.cpp \
              src/ui/effects.cpp src/xg/model.cpp $(VST3_SDK_SRCS)
 VST3_OBJS := $(VST3_SRCS:%.cpp=$(BUILD)/vst3obj/%.o)

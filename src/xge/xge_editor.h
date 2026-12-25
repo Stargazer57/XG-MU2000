@@ -1,0 +1,76 @@
+// license:BSD-3-Clause
+//
+// XG Editerer, native: the editor of S-MU2000 XGE, drawn with Dear ImGui's
+// draw lists inside the plug-in window.
+//
+// A port of XG Editerer's main panel (xgedit.pyw): the same frames, controls
+// and sizes (737 x 498 panel units, scaled to the window), the same mouse
+// handling (drag numbers up / down, wheel, double-click a knob to reset,
+// double- or right-click a number to type it, numpad + / - nudges), and the
+// same SysEx. What it sends goes into the emulator's MIDI input through the
+// `sender` the host passes to frame().
+//
+// Platform-free: the host turns its window messages into the calls below.
+
+#ifndef S_MU2000_XGE_EDITOR_H
+#define S_MU2000_XGE_EDITOR_H
+
+#pragma once
+
+#include "xge_core.h"
+
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+struct ImDrawList;
+struct ImFontAtlas;
+
+namespace xge {
+
+class editor
+{
+public:
+	// Puts one complete MIDI message into the synth; false when it cannot take
+	// it now (full): the editor tries again next frame
+	using sender = std::function<bool(const uint8_t *, size_t)>;
+
+	editor();
+	~editor();
+
+	// The fonts go into the atlas between frames (right after the ImGui context
+	// is made, or on a rebuild)
+	void load_fonts(ImFontAtlas *atlas);
+
+	// Draw the whole editor into dl, w x h pixels, and pass on what is due to
+	// be sent. Call once per frame
+	void frame(ImDrawList *dl, int w, int h, const sender &send);
+
+	// Input, in window pixels
+	void mouse_down(int x, int y, bool shift);
+	void mouse_move(int x, int y, bool shift);
+	void mouse_up(int x, int y);
+	void mouse_right(int x, int y);
+	void wheel(int x, int y, int steps, bool shift);
+	// Windows virtual-key codes (the editor's keys are the same on every layout)
+	void key(int vk, bool down, bool ctrl = false);
+	void chr(unsigned c);           // typed characters, for the number field
+	void focus_lost();              // lets go of held notes
+
+	// The editor's state for the song: the setup and the editor's own options.
+	// changed() is true once after each edit, so the host can store it
+	std::vector<uint8_t> save_state() const;
+	bool load_state(const std::vector<uint8_t> &blob);
+	bool take_changed();
+
+	struct impl;                    // (internal; public so the widgets in the .cpp can name it)
+
+private:
+	std::unique_ptr<impl> m;
+};
+
+} // namespace xge
+
+#endif
