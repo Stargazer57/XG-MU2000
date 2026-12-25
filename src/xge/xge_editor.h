@@ -61,6 +61,15 @@ public:
 
 	// The editor's state for the song: the setup and the editor's own options.
 	// changed() is true once after each edit, so the host can store it
+	// Whether the emulated synth is running. While it is not, the editor says
+	// why over the panel; with `failed`, it offers to choose the ROM folder
+	enum class synth { starting, ready, failed };
+	void set_synth(synth s, const std::string &why = "");
+	// Asked for by the editor (the ROM prompt, or Settings): the host shows a
+	// folder picker and reports back with notice()
+	std::function<void()> on_pick_roms;
+	void notice(const std::string &text);   // a line in the status bar
+
 	std::vector<uint8_t> save_state() const;
 	bool load_state(const std::vector<uint8_t> &blob);
 	bool take_changed();

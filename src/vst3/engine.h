@@ -116,6 +116,9 @@ public:
 	// ボードを探すところからやり直すので、挿したボードが UTIL → PLG に並ぶ。起動が済んでいるときだけ効き、
 	// 別スレッドで進めてすぐ返る。その間は「起動中」（音は無音、届いた MIDI は溜めて後から流す）
 	void restart();
+	// S-MU2000 XGE: look for the ROMs again after the first start found none (the
+	// user has just chosen their folder). Does nothing unless the start failed
+	void retry_boot();
 	// 止めておく・戻す。IPluginBase::terminate / initialize から（**音声スレッドが回っていないとき**）。
 	// park は起動を待ちきってから、スレーブの別スレッドを止める。この DLL のコードを走るスレッドを
 	// 残さないため（ホストが本体を手放さないまま DLL を外すと、残ったスレッドが消えたコードを走って落ちる）。

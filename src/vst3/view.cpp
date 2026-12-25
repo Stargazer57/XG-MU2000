@@ -503,26 +503,16 @@ void plug_view::repaint(ImDrawList *dl, const ui::im::fonts &fonts, int w, int h
 			if (!st.empty())
 				im.xe.load_state(st);
 		}
-		const bool ready = m_engine.state() == status::ready;
+		const status st = m_engine.state();
+		const bool ready = st == status::ready;
+		im.xe.set_synth(ready ? xge::editor::synth::ready
+		                      : st == status::loading ? xge::editor::synth::starting : xge::editor::synth::failed,
+		                st == status::failed ? m_engine.message() : std::string());
 		ui::bridge &br = m_engine.panel();
 		im.xe.frame(dl, w, h, ready ? xge::editor::sender([&br](const uint8_t *p, size_t n) { return br.send(p, n); })
 		                            : xge::editor::sender());
 		if (im.xe.take_changed())
 			m_engine.xged().set_vec(im.xe.save_state());
-		if (!ready) {
-			// the emulator is not running (yet): say why, over the editor
-			const std::string msg = m_engine.state() == status::loading
-			    ? std::string("Starting the MU2000...")
-			    : "The MU2000 cannot start: " + m_engine.message() +
-			          "\nPut the ROM files in Documents\\S-MU2000\\roms (or set S_MU2000_ROMS).";
-			const ImVec2 ts = ImGui::CalcTextSize(msg.c_str());
-			const float bw = ts.x + 40, bh = ts.y + 28;
-			const ImVec2 p0((w - bw) / 2, (h - bh) / 2);
-			dl->AddRectFilled(ImVec2(0, 0), ImVec2(float(w), float(h)), IM_COL32(0, 0, 0, 120));
-			dl->AddRectFilled(p0, ImVec2(p0.x + bw, p0.y + bh), IM_COL32(26, 29, 34, 245), 6);
-			dl->AddRect(p0, ImVec2(p0.x + bw, p0.y + bh), IM_COL32(185, 241, 92, 200), 6);
-			dl->AddText(ImVec2(p0.x + 20, p0.y + 14), IM_COL32(213, 217, 223, 255), msg.c_str());
-		}
 		m_engine.notify_idle(false);
 		card_tick();
 		return;

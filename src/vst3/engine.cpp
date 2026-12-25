@@ -211,6 +211,19 @@ void engine::start()
 	m_thread = std::thread([this] { boot(); });
 }
 
+void engine::retry_boot()
+{
+	std::lock_guard<std::mutex> park(m_park_mutex);
+	if (state() != status::failed)
+		return;
+	// the failed start's thread has finished: clear it away and start again
+	if (m_thread.joinable())
+		m_thread.join();
+	m_message.clear();
+	m_state.store(status::loading, std::memory_order_release);
+	m_thread = std::thread([this] { boot(); });
+}
+
 void engine::restart()
 {
 	std::lock_guard<std::mutex> park(m_park_mutex);

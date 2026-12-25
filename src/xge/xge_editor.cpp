@@ -351,6 +351,13 @@ struct editor::impl
 
 	std::vector<popup> popups;      // [0] the menu, [1] its open submenu
 
+	// the synth: while it is not running, a notice over the panel
+	editor::synth synth_state = editor::synth::ready;
+	std::string synth_why;
+	std::function<void()> pick_roms;
+	float rom_btn[4] = {};          // the notice's button (units)
+	void draw_synth_notice();
+
 	// ---- sending
 	struct queued { message m; bool live; };
 	std::deque<queued> q;           // paced (SysEx)
@@ -2430,6 +2437,11 @@ void editor::impl::open_settings_menu()
 	sep.separator = true;
 	items.push_back(sep);
 	items.push_back({ "Send every edit live", [this] { opt.live = !opt.live; state_changed = true; }, opt.live });
+	items.push_back(sep);
+	items.push_back({ "ROM folder...", [this] {
+		                 if (pick_roms)
+			                 pick_roms();
+	                 } });
 	// under the SETTINGS button
 	for (auto &c : ctrls)
 		if (auto *b = dynamic_cast<button *>(c.get()))
@@ -2455,7 +2467,57 @@ void editor::impl::draw_all()
 	for (auto &c : ctrls)
 		c->draw(*this);
 	draw_entry();
+	draw_synth_notice();
 	draw_popups();
+}
+
+void editor::impl::draw_synth_notice()
+{
+	if (synth_state == editor::synth::ready)
+		return;
+	g.rect(0, 0, BASE_W, BASE_H, col("#000000", 0.55f));
+	std::vector<std::string> lines;
+	if (synth_state == editor::synth::starting) {
+		lines.push_back("Starting the MU2000...");
+	} else {
+		lines.push_back("The MU2000 cannot start: its ROMs were not found.");
+		lines.push_back("Choose the folder that holds mu2000_flash.bin and the dump folder;");
+		lines.push_back("it is remembered for every S-MU2000 plug-in and the S-MU2000 app.");
+		// the places looked in (the engine's message lists them indented)
+		bool any = false;
+		size_t at = 0;
+		while (at < synth_why.size()) {
+			size_t e = synth_why.find('\n', at);
+			if (e == std::string::npos)
+				e = synth_why.size();
+			const std::string ln = synth_why.substr(at, e - at);
+			at = e + 1;
+			if (ln.size() > 2 && ln[0] == ' ' && ln[1] == ' ') {
+				if (!any)
+					lines.push_back(""), lines.push_back("Looked in:");
+				any = true;
+				if (lines.size() < 18)
+					lines.push_back(ln);
+			}
+		}
+	}
+	float tw = 0;
+	for (const std::string &l : lines)
+		tw = std::max(tw, g.text_width(l, 7));
+	const float lh = 11, bw = std::min(BASE_W - 20, tw + 30);
+	const bool btn = synth_state == editor::synth::failed;
+	const float bh = lines.size() * lh + 20 + (btn ? 24 : 0);
+	const float x0 = (BASE_W - bw) / 2, y0 = (BASE_H - bh) / 2;
+	g.rrect(x0, y0, x0 + bw, y0 + bh, 5, col(th.PANEL), col(th.ACCENT, 0.8f));
+	float y = y0 + 10 + lh / 2;
+	for (size_t i = 0; i < lines.size(); i++, y += lh)
+		g.text(x0 + 15, y, g.fit(lines[i], 7, bw - 30), col(i == 0 ? th.TITLE : th.TEXT), 7, A_W, i == 0);
+	if (btn) {
+		const float w = 110, h = 15, bx = (BASE_W - w) / 2, by = y0 + bh - h - 10;
+		rom_btn[0] = bx; rom_btn[1] = by; rom_btn[2] = bx + w; rom_btn[3] = by + h;
+		g.rrect(bx, by, bx + w, by + h, 2.5f, col(th.LCD), col(th.LCD));
+		g.text(bx + w / 2, by + h / 2, "CHOOSE ROM FOLDER...", col("#11160b"), 6.5f, A_CENTER, true);
+	}
 }
 
 // ====================================================================== state for the song
@@ -2606,6 +2668,12 @@ void editor::mouse_down(int px, int py, bool shift)
 	const float bx = (px - a.g.ox) / a.g.S, by = (py - a.g.oy) / a.g.S;
 	if (a.popup_mouse_down(bx, by))
 		return;
+	if (a.synth_state != synth::ready) {
+		if (a.synth_state == synth::failed && bx >= a.rom_btn[0] && bx <= a.rom_btn[2] && by >= a.rom_btn[1] &&
+		    by <= a.rom_btn[3] && a.pick_roms)
+			a.pick_roms();
+		return;
+	}
 	if (a.entry.open) {
 		const bool inside = bx >= a.entry.x && bx <= a.entry.x + a.entry.w && by >= a.entry.y && by <= a.entry.y + a.entry.h;
 		if (inside) {
@@ -2667,6 +2735,8 @@ void editor::mouse_right(int px, int py)
 {
 	impl &a = *m;
 	const float bx = (px - a.g.ox) / a.g.S, by = (py - a.g.oy) / a.g.S;
+	if (a.synth_state != synth::ready)
+		return;
 	a.popups.clear();
 	a.close_entry(false);
 	a.mx = px;
@@ -2778,6 +2848,15 @@ void editor::chr(unsigned c)
 			a.entry.text += char(c);
 	}
 }
+
+void editor::set_synth(synth s, const std::string &why)
+{
+	m->synth_state = s;
+	m->synth_why = why;
+	m->pick_roms = on_pick_roms;
+}
+
+void editor::notice(const std::string &text) { m->status(text); }
 
 void editor::focus_lost()
 {

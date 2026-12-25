@@ -33,6 +33,9 @@
 
 #ifdef SMU2000_XGED
 #include "xge/xge_editor.h"
+#include "rom_search.h"
+#include "roms_dir.h"
+#include <shlobj.h>
 #endif
 
 #include <windows.h>
@@ -351,6 +354,8 @@ LRESULT win_window::handle(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 	// S-MU2000 XGE: XG Editerer takes the mouse and the keys (src/xge/xge_editor.h)
 	{
 		xge::editor &xe = m_owner.xge();
+		if (!xe.on_pick_roms)
+			xe.on_pick_roms = [h, &owner = m_owner] { xge_pick_roms(h, owner); };
 		const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
 		switch (msg) {
 		case WM_LBUTTONDOWN:
@@ -494,6 +499,53 @@ LRESULT win_window::handle(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 	return DefWindowProcA(h, msg, wp, lp);
 }
 
+
+#ifdef SMU2000_XGED
+// S-MU2000 XGE: the ROM folder, chosen from the editor. Written to roms.txt, where
+// every S-MU2000 plug-in and the app look, and a start that found no ROMs is retried
+static void xge_pick_roms(HWND owner, plug_view &view)
+{
+	xge::editor &xe = view.xge();
+	BROWSEINFOW bi = {};
+	bi.hwndOwner = owner;
+	bi.lpszTitle = L"Choose the folder that holds the MU2000 ROMs (mu2000_flash.bin and the dump folder)";
+	bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+	const HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+	PIDLIST_ABSOLUTE id = SHBrowseForFolderW(&bi);
+	wchar_t wpath[MAX_PATH * 4] = {};
+	const bool got = id && SHGetPathFromIDListW(id, wpath);
+	if (id)
+		CoTaskMemFree(id);
+	if (SUCCEEDED(co))
+		CoUninitialize();
+	if (!got)
+		return;
+	const int n = WideCharToMultiByte(CP_UTF8, 0, wpath, -1, nullptr, 0, nullptr, nullptr);
+	std::string picked(size_t(n > 0 ? n - 1 : 0), '\0');
+	if (n > 1)
+		WideCharToMultiByte(CP_UTF8, 0, wpath, -1, picked.data(), n, nullptr, nullptr);
+	const std::string ansi = smu2000::path_to_ansi(std::filesystem::path(wpath));   // the ROM code opens with fopen
+	const std::string ok = smu2000::accept_roms_choice(ansi);
+	if (ok.empty()) {
+		std::string missing;
+		for (const smu2000::fs::path &rel : smu2000::roms_missing(smu2000::path_from_ansi(smu2000::full_path(ansi))))
+			missing += (missing.empty() ? "" : ", ") + rel.generic_string();
+		xe.notice(picked + " does not hold the whole ROM set (missing: " + missing + ")");
+		return;
+	}
+	std::string err;
+	if (!smu2000::write_roms_pointer(ok, err)) {
+		xe.notice("Cannot remember the ROM folder: " + err);
+		return;
+	}
+	if (view.eng().state() == status::failed) {
+		xe.notice("ROM folder saved - starting the MU2000");
+		view.eng().retry_boot();
+	} else {
+		xe.notice("ROM folder saved: it is used from the next time the plug-in starts");
+	}
+}
+#endif
 
 plug_window *plug_window_create(plug_view &owner)
 {
