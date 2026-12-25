@@ -263,6 +263,7 @@ struct bind
 	std::function<std::vector<int>()> offs;       // file offsets (none: an editor setting)
 	std::function<int()> hi_fn, lo_fn;
 	bool effect_param = false;
+	int ep = -1;                    // effect parameter number (0-15), for its tooltip
 
 	int hi_now() const { return hi_fn ? hi_fn() : hi; }
 	int lo_now() const { return lo_fn ? lo_fn() : lo; }
@@ -357,6 +358,10 @@ struct editor::impl
 	int last_click_x = 0, last_click_y = 0;
 	int mx = -1, my = -1;
 	std::string hover_tip, status_msg;
+	ctrl *hover_ctrl = nullptr, *tip_hidden = nullptr;   // a click hides the tip until the pointer moves on
+	double hover_since = 0;
+	void draw_tooltip();
+	std::string tip_for(ctrl *c);
 	std::map<int, int> vk_held;     // vk -> note
 	int mouse_note = -1;
 
@@ -2429,6 +2434,7 @@ void editor::impl::build()
 		b.fmtf = [this, i](int v) { return effect_param_bounds(i).ms ? fmt("%.1f", v / 10.0) : fmt_int(v); };
 		b.tip = fmt("Effect parameter %d", i + 1);
 		b.effect_param = true;
+		b.ep = i;
 		b.offs = [this, i] {
 			const int ad = eff().params[size_t(i)];
 			std::vector<int> o{ x.offset(effect, ad) };
@@ -2608,7 +2614,7 @@ void editor::impl::build()
 	add(new label(681, 467, "VELOCITY LIMIT", 5.8f));
 
 	// ---------- status bar
-	add(new label(6, 491, "", 6.3f, &theme::DIM, A_W, false, [this] { return hover_tip.empty() ? status_msg : hover_tip; }));
+	add(new label(6, 491, "", 6.3f, &theme::DIM, A_W, false, [this] { return status_msg; }));
 	add(new label(727, 491, "", 6.3f, &theme::DIM, A_E, false, [this] { return midi_status(); }));
 }
 
@@ -2771,6 +2777,7 @@ void editor::impl::draw_all()
 	browser_draw();
 	draw_synth_notice();
 	draw_popups();
+	draw_tooltip();
 }
 
 void editor::impl::draw_synth_notice()
@@ -2982,6 +2989,7 @@ void editor::frame(ImDrawList *dl, int w, int h, const sender &send)
 void editor::mouse_down(int px, int py, bool shift)
 {
 	impl &a = *m;
+	a.tip_hidden = a.hover_ctrl;
 	a.mx = px;
 	a.my = py;
 	const float bx = (px - a.g.ox) / a.g.S, by = (py - a.g.oy) / a.g.S;
@@ -3046,12 +3054,18 @@ void editor::mouse_move(int px, int py, bool shift)
 		a.browser_hit(bx, by, k, i);
 		a.br.hover_kind = k;
 		a.br.hover_i = i;
-		a.hover_tip = "Voice List: click a voice to assign it to the selected part, right-click to make it a favorite";
+		a.hover_tip.clear();
+		a.hover_ctrl = nullptr;
 		return;
 	}
 	a.br.hover_kind.clear();
 	ctrl *c = a.hit(bx, by);
-	a.hover_tip = c ? c->tip : "";
+	if (c != a.hover_ctrl) {
+		a.hover_ctrl = c;
+		a.hover_since = now_s();
+		a.tip_hidden = nullptr;
+	}
+	a.hover_tip = a.tip_for(c);
 }
 
 void editor::mouse_up(int, int)
@@ -3067,6 +3081,7 @@ void editor::mouse_up(int, int)
 void editor::mouse_right(int px, int py)
 {
 	impl &a = *m;
+	a.tip_hidden = a.hover_ctrl;
 	const float bx = (px - a.g.ox) / a.g.S, by = (py - a.g.oy) / a.g.S;
 	if (a.synth_state != synth::ready)
 		return;
@@ -3085,6 +3100,7 @@ void editor::mouse_right(int px, int py)
 void editor::wheel(int px, int py, int steps, bool shift)
 {
 	impl &a = *m;
+	a.tip_hidden = a.hover_ctrl;
 	const float bx = (px - a.g.ox) / a.g.S, by = (py - a.g.oy) / a.g.S;
 	if (!a.popups.empty()) {
 		for (popup &p : a.popups)
@@ -3500,7 +3516,18 @@ void editor::impl::open_file(const std::string &path)
 	if (br.open)
 		browser_sync();
 	status((ext == ".xge" ? "Opened " + name : "Imported " + name + " - SAVE AS to keep it as an .XGE") +
-	       (warn.empty() ? "" : " (" + warn + ")") + " - SEND ALL puts it in the synth");
+	       (warn.empty() ? "" : " (" + warn + ")"));
+	// straight into the synth: a .syx as it is (all of its SysEx, also what the editor does
+	// not show), anything else as the editor's setup
+	if (opt.live) {
+		if (ext == ".syx") {
+			const messages ms = split_sysex(raw);
+			queue_job(ms);
+			status(fmt("Sending %s (%d SysEx messages)", name.c_str(), int(ms.size())));
+		} else {
+			send_all();
+		}
+	}
 }
 
 bool editor::impl::cmd_save()
@@ -4492,5 +4519,78 @@ void editor::impl::take_receive(const message &m)
 }
 
 void editor::receive_from_synth() { m->start_receive(); }
+
+} // namespace xge
+
+namespace xge {
+
+// ====================================================================== tooltips
+
+std::string editor::impl::tip_for(ctrl *c)
+{
+	if (!c)
+		return "";
+	if (auto *vc = dynamic_cast<value_ctrl *>(c))
+		if (vc->b.ep >= 0) {
+			// the effect parameter's full name and range, for this effect type
+			const type_entry t = effect_type_entry();
+			if (t.layout >= 0) {
+				const auto &lay = effect_layout(t.layout);
+				if (vc->b.ep < int(lay.size()))
+					return std::string(lay[size_t(vc->b.ep)].name) +
+					       (lay[size_t(vc->b.ep)].range ? std::string("  (") + lay[size_t(vc->b.ep)].range + ")" : "");
+			}
+			return "Not used by this effect type";
+		}
+	return c->tip;
+}
+
+void editor::impl::draw_tooltip()
+{
+	if (hover_tip.empty() || !hover_ctrl || hover_ctrl == tip_hidden || pressed || entry.open || !popups.empty() ||
+	    synth_state != editor::synth::ready || now_s() - hover_since < 0.45)
+		return;
+	const float size = 6.6f, pad = 4, lh = 9;
+	// long tips wrap at about 60 % of the panel
+	std::vector<std::string> lines;
+	{
+		const float max_w = BASE_W * 0.6f;
+		std::string cur, word;
+		auto flush_word = [&] {
+			const std::string t = cur.empty() ? word : cur + " " + word;
+			if (!cur.empty() && g.text_width(t, size) > max_w) {
+				lines.push_back(cur);
+				cur = word;
+			} else {
+				cur = t;
+			}
+			word.clear();
+		};
+		for (char ch : hover_tip) {
+			if (ch == ' ')
+				flush_word();
+			else
+				word += ch;
+		}
+		flush_word();
+		if (!cur.empty())
+			lines.push_back(cur);
+	}
+	float w = 0;
+	for (const std::string &l : lines)
+		w = std::max(w, g.text_width(l, size));
+	w += pad * 2;
+	const float h = lines.size() * lh + pad;
+	const float mxu = (mx - g.ox) / g.S, myu = (my - g.oy) / g.S;
+	float x0 = mxu + 9, y0 = myu + 13;
+	if (x0 + w > BASE_W - 2)
+		x0 = std::max(2.0f, BASE_W - 2 - w);
+	if (y0 + h > BASE_H - 2)
+		y0 = myu - h - 5;
+	g.rrect(x0 + 1, y0 + 1.5f, x0 + w + 1, y0 + h + 1.5f, 3, col("#000000", 0.35f));
+	g.rrect(x0, y0, x0 + w, y0 + h, 3, col("#1c1f24"), col(th.LCD_DIM));
+	for (size_t i = 0; i < lines.size(); i++)
+		g.text(x0 + pad, y0 + pad / 2 + lh * i + lh / 2, lines[i], col(th.TEXT), size, A_W);
+}
 
 } // namespace xge
