@@ -248,7 +248,7 @@ void gfx::knob(float cx, float cy, float r, float t0, float t1, float ptr, ImU32
 	dl->AddCircleFilled(c, R, col(th.KNOB_EDGE), 0);
 	dl->AddCircleFilled(c, R - 1.0f, col(th.KNOB), 0);
 	// angles: 225 degrees (left stop) round to -45 (right stop), clockwise on screen
-	auto ang = [](float t) { return float((225.0 - 270.0 * t) * M_PI / 180.0); };
+	auto ang = [](float t) { return float((225.0 - 270.0 * t) * 3.14159265358979323846 / 180.0); };
 	auto arc = [&](float a0t, float a1t, ImU32 cc) {
 		const float a0 = -ang(a0t), a1 = -ang(a1t);   // ImGui's angles run with y down
 		const int n = std::max(2, int(std::fabs(a1 - a0) * R / 2.0f));
