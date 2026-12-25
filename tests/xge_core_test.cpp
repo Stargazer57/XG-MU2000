@@ -22,7 +22,7 @@ int main(int argc, char **argv)
 {
 	bytes f;
 	if (argc < 2 || !load_file(argv[1], f)) return 1;
-	image x(f);
+	image x(widen(f));   // as XGEFile: parts 33-64 follow the file
 	hex("default", default_image());
 	printf("tune %d detune0 %d\n", x.master_tune(), x.part_detune(0));
 	for (block b : { block::reverb, block::chorus, block::variation, block::insertion })
