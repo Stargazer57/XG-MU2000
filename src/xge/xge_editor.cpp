@@ -386,6 +386,26 @@ struct editor::impl
 		double at = 0, until = 0;
 	} dump;
 	message inbuf;
+
+	// reading the whole setup back from the synth
+	struct {
+		bool active = false, waiting = false;
+		std::deque<std::array<int, 3>> reqs;
+		double until = 0;
+		int asked = 0, got = 0;
+	} rx;
+	void start_receive();
+	void take_receive(const message &m);
+
+	// the MIDI song
+	std::string song_path;
+	bool song_pending = false;      // play once the setup has gone out
+	void song_toggle();
+	void song_stop();
+	editor::song_status song() const
+	{
+		return owner && owner->on_song_status ? owner->on_song_status() : editor::song_status{};
+	}
 	void request_effect_values(block b) { dump.want = true; dump.waiting = false; dump.b = b; dump.at = now_s() + 0.2; }
 	void poll_synth();
 	void take_effect_dump(const message &m);
@@ -751,6 +771,15 @@ struct editor::impl
 		if (job && (job_done >= job_total || q.empty())) {
 			job = false;
 			status("Setup sent");
+			if (song_pending) {
+				song_pending = false;
+				bytes raw;
+				if (!song_path.empty() && load_file(song_path, raw) && owner && owner->on_song_start &&
+				    owner->on_song_start(raw, base_name(song_path)))
+					status("Playing " + base_name(song_path));
+				else
+					status("Cannot play " + base_name(song_path));
+			}
 		}
 	}
 	void short_msg(std::initializer_list<int> b)
@@ -1295,6 +1324,25 @@ cell add_cell(impl &a, float x, float y, float w, const std::string &lab, const 
 	c.lab = a.add(new label(x + w / 2, cy + knob_r + 5.2f, lab));
 	return c;
 }
+
+// ---------------------------------------------------------------- play button (a loaded MIDI song)
+
+std::string fmt_time(double s)
+{
+	const int t = int(std::max(0.0, s));
+	return fmt("%d:%02d", t / 60, t % 60);
+}
+
+struct play_button : ctrl
+{
+	play_button(float right, float y_, float h_)
+	{
+		x = right - 16; y = y_; w = 16; h = h_;
+		tip = "Play / pause the MIDI song (starts by sending the setup)";
+	}
+	void draw(impl &a) override;
+	void press(impl &a, float, float, int, bool) override;
+};
 
 // ---------------------------------------------------------------- part list
 
@@ -2292,6 +2340,7 @@ void editor::impl::build()
 		};
 		auto *mt = add(new label(right, base_y, "", 6.5f, &theme::DIM, A_SE, false, [this] { return model_text(); }));
 		mt->baseline = true;
+		add(new play_button(right, 11.5f, 12));
 	}
 	add(new graph(215, 79, 330, 90.46f));
 	{
@@ -2685,6 +2734,7 @@ void editor::impl::open_settings_menu()
 	items.push_back(sep);
 	items.push_back({ "Send every edit live", [this] { opt.live = !opt.live; state_changed = true; }, opt.live });
 	items.push_back(sep);
+	items.push_back({ "Get the setup from the synth", [this] { start_receive(); } });
 	items.push_back({ "Original S-MU2000 panel", [this] {
 		                 if (owner && owner->on_classic)
 			                 owner->on_classic();
@@ -3322,6 +3372,8 @@ void editor::impl::open_menu(ctrl *c)
 
 void editor::impl::cmd_new()
 {
+	song_stop();
+	song_path.clear();
 	begin_edit();
 	x.data = default_image();
 	end_edit();
@@ -3419,7 +3471,12 @@ void editor::impl::open_file(const std::string &path)
 		if (skipped)
 			warn = fmt("%d SysEx message(s) had nothing the editor can hold", skipped);
 		if (smf && smf_has_notes(raw))
-			warn += std::string(warn.empty() ? "" : "; ") + "its notes are not played here (play the file from your DAW)";
+			warn += std::string(warn.empty() ? "" : "; ") + "\xE2\x96\xB6 above the synth name plays the song";
+	}
+	song_stop();
+	{
+		const bool smf = raw.size() >= 4 && raw[0] == 'M' && raw[1] == 'T' && raw[2] == 'h' && raw[3] == 'd';
+		song_path = smf && smf_has_notes(raw) ? path : std::string();
 	}
 	begin_edit();
 	x.data = nx.data;
@@ -4277,6 +4334,27 @@ void editor::impl::poll_synth()
 	}
 	if (dump.waiting && t > dump.until)
 		dump.want = dump.waiting = false;   // no answer: keep what we have
+	if (rx.active && !rx.waiting && q.empty() && e->on_ask) {
+		if (rx.reqs.empty()) {
+			rx.active = false;
+			end_edit();
+			state_changed = true;
+			dirty = true;
+			status(fmt("Received the setup from the synth (%d of %d blocks)", rx.got, rx.asked));
+		} else {
+			const auto r = rx.reqs.front();
+			const uint8_t req[] = { 0xF0, 0x43, uint8_t(0x20 | (opt.device & 0x0F)), 0x4C, uint8_t(r[0]), uint8_t(r[1]),
+			                        uint8_t(r[2]), 0xF7 };
+			if (e->on_ask(req, sizeof req)) {
+				rx.reqs.pop_front();
+				rx.asked++;
+				rx.waiting = true;
+				rx.until = t + 0.5;
+			}
+		}
+	}
+	if (rx.waiting && t > rx.until)
+		rx.waiting = false;                  // no answer for that block: on to the next
 	if (!e->on_take)
 		return;
 	uint8_t v;
@@ -4286,7 +4364,10 @@ void editor::impl::poll_synth()
 		else if (!inbuf.empty() && v < 0xF8)   // (real-time bytes may sit inside SysEx)
 			inbuf.push_back(v);
 		if (v == 0xF7 && !inbuf.empty()) {
-			take_effect_dump(inbuf);
+			if (rx.active)
+				take_receive(inbuf);
+			else
+				take_effect_dump(inbuf);
 			inbuf.clear();
 		}
 		if (inbuf.size() > 4096)
@@ -4324,5 +4405,92 @@ void editor::impl::take_effect_dump(const message &m)
 		dirty = true;
 	}
 }
+
+} // namespace xge
+
+namespace xge {
+
+// ====================================================================== song, read-back
+
+void play_button::draw(impl &a)
+{
+	if (a.song_path.empty())
+		return;
+	const editor::song_status st = a.song();
+	const bool on = st.playing && !st.paused;
+	a.g.rrect(x, y, x + w, y + h, 2.5f, on ? col(a.th.LCD) : col("#252a31"), col(a.th.LCD));
+	const float cx = x + w / 2, cy = y + h / 2;
+	const ImU32 c = on ? col("#11160b") : col(a.th.LCD);
+	if (on) {
+		for (float dx : { -1.9f, 0.9f })
+			a.g.rect(cx + dx, cy - 3, cx + dx + 1.4f, cy + 3, c);
+	} else {
+		a.g.poly({ cx - 2.2f, cy - 3.2f, cx - 2.2f, cy + 3.2f, cx + 3.2f, cy }, c);
+	}
+	const std::string t = a.song_pending ? std::string("sending setup\xE2\x80\xA6")
+	                    : st.chasing      ? std::string("cueing\xE2\x80\xA6")
+	                                      : fmt_time(st.pos) + " / " + fmt_time(st.len);
+	a.g.text(x - 4, cy, t, col(on ? a.th.ACCENT : a.th.DIM), 6.2f, A_E, false, true);
+}
+
+void play_button::press(impl &a, float, float, int, bool)
+{
+	if (!a.song_path.empty())
+		a.song_toggle();
+}
+
+void editor::impl::song_toggle()
+{
+	const editor::song_status st = song();
+	if (st.playing) {
+		if (owner && owner->on_song_pause)
+			owner->on_song_pause(!st.paused);
+		return;
+	}
+	if (song_pending)
+		return;
+	song_pending = true;
+	send_all();   // the setup first, then the song (pump starts it when the setup is out)
+}
+
+void editor::impl::song_stop()
+{
+	song_pending = false;
+	if (owner && owner->on_song_stop && song().playing)
+		owner->on_song_stop();
+}
+
+void editor::impl::start_receive()
+{
+	if (!owner || !owner->on_ask || !owner->on_take) {
+		status("The synth cannot be asked from here");
+		return;
+	}
+	rx = {};
+	rx.active = true;
+	rx.reqs.push_back({ 0x00, 0x00, 0x00 });
+	rx.reqs.push_back({ 0x02, 0x01, 0x00 });
+	if (model().eq)
+		rx.reqs.push_back({ 0x02, 0x40, 0x00 });
+	for (block e : EFFECTS)
+		if (ins_index(e) >= 0 && effect_available(e))
+			rx.reqs.push_back({ 0x03, ins_index(e), 0x00 });
+	for (int p = 0; p < nparts(); p++)
+		rx.reqs.push_back({ 0x08, p, 0x00 });
+	begin_edit();   // one undo step for the lot
+	status("Reading the setup from the synth...");
+}
+
+void editor::impl::take_receive(const message &m)
+{
+	if (m.size() < 11 || m[1] != 0x43 || (m[2] & 0xF0) != 0x00 || m[3] != 0x4C)
+		return;
+	if (apply_xg_sysex(x, m)) {
+		rx.got++;
+		rx.waiting = false;
+	}
+}
+
+void editor::receive_from_synth() { m->start_receive(); }
 
 } // namespace xge

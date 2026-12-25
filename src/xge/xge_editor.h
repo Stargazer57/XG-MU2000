@@ -88,6 +88,16 @@ public:
 	bool classic() const;
 	void set_classic(bool on);
 
+	// Read the whole setup back from the synth (dump requests; needs on_ask / on_take)
+	void receive_from_synth();
+
+	// A MIDI song (opened .mid with notes), played into the synth by the host
+	struct song_status { bool playing = false, paused = false, chasing = false; double pos = 0, len = 0; };
+	std::function<bool(const std::vector<uint8_t> &file, const std::string &name)> on_song_start;
+	std::function<void(bool pause)> on_song_pause;
+	std::function<void()> on_song_stop;
+	std::function<song_status()> on_song_status;
+
 	std::vector<uint8_t> save_state() const;
 	bool load_state(const std::vector<uint8_t> &blob);
 	bool take_changed();

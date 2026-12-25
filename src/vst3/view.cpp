@@ -23,6 +23,7 @@
 
 #ifdef SMU2000_XGED
 #include "xge/xge_editor.h"
+#include "ui/player.h"
 #include "imgui.h"
 #endif
 
@@ -153,6 +154,7 @@ struct plug_view::impl
 #ifdef SMU2000_XGED
 	// S-MU2000 XGE: XG Editerer, native, in place of the panel
 	xge::editor xe;
+	ui::player song;                // the editor's MIDI song, played into the synth
 	bool xe_restored = false;
 	void *xe_font_ctx = nullptr;
 #endif
@@ -506,6 +508,9 @@ void plug_view::set_classic(bool on)
 			m_window->set_size(m_w, m_h);
 	}
 	m_impl->panel.resize(m_w, m_h);
+	// back from the original panel: what was changed there is in the synth, so read it back
+	if (!on && m_engine.state() == status::ready)
+		m_impl->xe.receive_from_synth();
 	if (m_impl->xe.take_changed())
 		m_engine.xged().set_vec(m_impl->xe.save_state());
 }
@@ -534,18 +539,38 @@ void plug_view::repaint(ImDrawList *dl, const ui::im::fonts &fonts, int w, int h
 			if (!st.empty())
 				im.xe.load_state(st);
 		}
-		if (!im.xe.on_classic)
-			im.xe.on_classic = [this] { set_classic(true); };
-		if (im.xe.classic() != m_classic)
-			set_classic(im.xe.classic());   // as the song left it
-	}
-	if (!m_classic) {
-		impl &im = *m_impl;
 		if (!im.xe.on_ask) {
 			ui::bridge &b = m_engine.panel();
 			im.xe.on_ask = [&b](const uint8_t *p, size_t n) { return b.ask(std::vector<uint8_t>(p, p + n)); };
 			im.xe.on_take = [&b](uint8_t &v) { return b.take_out(v); };
 		}
+		if (!im.xe.on_classic)
+			im.xe.on_classic = [this] { set_classic(true); };
+		if (!im.xe.on_song_start) {
+			ui::bridge &b = m_engine.panel();
+			im.song.set_player_reset(false);   // the editor has just sent its own setup
+			im.xe.on_song_start = [&im, &b](const std::vector<uint8_t> &f, const std::string &name) {
+				std::string err;
+				return im.song.start_from_memory(f.data(), f.size(), name, b, err);
+			};
+			im.xe.on_song_pause = [&im](bool on) { im.song.pause(on); };
+			im.xe.on_song_stop = [&im] { im.song.stop(); };
+			im.xe.on_song_status = [&im] {
+				xge::editor::song_status s;
+				const ui::player::state st = im.song.status();
+				s.playing = im.song.playing();
+				s.paused = st == ui::player::state::paused;
+				s.chasing = st == ui::player::state::chasing;
+				s.pos = im.song.position();
+				s.len = im.song.length();
+				return s;
+			};
+		}
+		if (im.xe.classic() != m_classic)
+			set_classic(im.xe.classic());   // as the song left it
+	}
+	if (!m_classic) {
+		impl &im = *m_impl;
 		const status st = m_engine.state();
 		const bool ready = st == status::ready;
 		im.xe.set_synth(ready ? xge::editor::synth::ready
