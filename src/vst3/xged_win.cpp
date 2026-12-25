@@ -235,7 +235,10 @@ bool xged_window::attach(void *parent, int w, int h)
 	if (!m_hwnd)
 		return false;
 	SetWindowLongPtrA(m_hwnd, GWLP_USERDATA, LONG_PTR(this));
-	start_editor();
+	// Open the editor once the emulator is running. If it cannot start (ROMs not
+	// found...), say why here: XG Editerer would cover the reason otherwise
+	m_note = L"Starting the MU2000\u2026";
+	SetTimer(m_hwnd, 2, 200, nullptr);
 	return true;
 }
 
@@ -380,6 +383,7 @@ void xged_window::detach()
 		m_proc = nullptr;
 	}
 	KillTimer(m_hwnd, 1);
+	KillTimer(m_hwnd, 2);
 	SetWindowLongPtrA(m_hwnd, GWLP_USERDATA, 0);
 	DestroyWindow(m_hwnd);
 	m_hwnd = nullptr;
@@ -388,6 +392,23 @@ void xged_window::detach()
 LRESULT CALLBACK xged_window::wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
 	auto *self = reinterpret_cast<xged_window *>(GetWindowLongPtrA(h, GWLP_USERDATA));
+	if (self && msg == WM_TIMER && wp == 2) {
+		const status st = self->m_owner.eng().state();
+		if (st == status::loading)
+			return 0;
+		KillTimer(h, 2);
+		if (st == status::ready) {
+			self->start_editor();
+		} else {
+			self->m_note = L"The MU2000 could not start, so XG Editerer was not opened.\n\n" +
+			               widen(self->m_owner.eng().message()) +
+			               L"\n\nS-MU2000 XGE finds ROMs the same way as S-MU2000, except inside its own "
+			               L"folder: ROMs kept inside S-MU2000.vst3 need copying to S-MU2000-XGE.vst3, or "
+			               L"better to Documents\\S-MU2000\\roms, where both plug-ins find them.";
+			InvalidateRect(h, nullptr, TRUE);
+		}
+		return 0;
+	}
 	if (self && msg == WM_TIMER) {
 		KillTimer(h, 1);
 		if (!self->m_connected) {
